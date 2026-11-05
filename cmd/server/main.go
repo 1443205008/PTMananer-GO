@@ -146,6 +146,7 @@ func main() {
 		fs := secured.Group("/fake-seed")
 		fs.GET("", fakeseed.ListHandler(fakeSvc))
 		fs.POST("", fakeseed.StartHandler(fakeSvc))
+		fs.POST("/batch-delete", fakeseed.BatchDeleteHandler(fakeSvc))
 		fs.DELETE("/:id/stop", fakeseed.StopHandler(fakeSvc))
 		fs.DELETE("/:id", fakeseed.DeleteHandler(fakeSvc))
 

@@ -593,6 +593,50 @@ func (s *Service) Remove(id string) (map[string]string, error) {
 	return map[string]string{"id": id}, nil
 }
 
+// RemoveMany 批量删除保种任务：先停止内存中的会话，再一次性删除记录。
+func (s *Service) RemoveMany(ids []string) (map[string]interface{}, error) {
+	seen := make(map[string]struct{}, len(ids))
+	uniq := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniq = append(uniq, id)
+	}
+	if len(uniq) == 0 {
+		return nil, &apiErr{status: http.StatusBadRequest, message: "请选择要删除的任务"}
+	}
+	for _, id := range uniq {
+		s.stopSession(id)
+	}
+	var deleted int64
+	const chunk = 500
+	for i := 0; i < len(uniq); i += chunk {
+		end := i + chunk
+		if end > len(uniq) {
+			end = len(uniq)
+		}
+		part := uniq[i:end]
+		args := make([]interface{}, len(part))
+		for j, id := range part {
+			args[j] = id
+		}
+		q := `DELETE FROM FakeSeedJob WHERE id IN (?` + strings.Repeat(",?", len(part)-1) + `)`
+		res, err := s.pool.Exec(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			deleted += n
+		}
+	}
+	return map[string]interface{}{"ids": uniq, "deleted": deleted}, nil
+}
+
 func (s *Service) List(accountID string) ([]FakeSeedJobResponse, error) {
 	q := jobSelect
 	var args []interface{}
@@ -751,6 +795,24 @@ func StopHandler(svc *Service) gin.HandlerFunc {
 func DeleteHandler(svc *Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		resp, err := svc.Remove(c.Param("id"))
+		if err != nil {
+			writeErr(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, resp)
+	}
+}
+
+func BatchDeleteHandler(svc *Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var body struct {
+			IDs []string `json:"ids" binding:"required"`
+		}
+		if err := c.ShouldBindJSON(&body); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"statusCode": 400, "message": "参数不合法"})
+			return
+		}
+		resp, err := svc.RemoveMany(body.IDs)
 		if err != nil {
 			writeErr(c, err)
 			return

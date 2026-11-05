@@ -1,8 +1,8 @@
 'use client';
 
-import React, { useState } from 'react';
-import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw } from 'lucide-react';
-import { useFakeSeedJobs, useStopFakeSeed, useRemoveFakeSeed } from '@/hooks/use-fake-seed';
+import React, { useEffect, useState } from 'react';
+import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw, X } from 'lucide-react';
+import { useFakeSeedJobs, useStopFakeSeed, useRemoveFakeSeed, useBatchRemoveFakeSeed } from '@/hooks/use-fake-seed';
 import { useAccounts } from '@/hooks/use-accounts';
 import { formatBytes, formatRelativeTime } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
@@ -19,7 +19,37 @@ export default function FakeSeedPage() {
   const { data: jobs, isLoading, refetch, isFetching } = useFakeSeedJobs(accountId || undefined);
   const { data: accounts } = useAccounts();
 
+  const batchRemove = useBatchRemoveFakeSeed();
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+
+  // 数据刷新 / 切换账号后，剔除已不存在的选中项
+  useEffect(() => {
+    if (!jobs) return;
+    setSelected((prev) => {
+      const ids = new Set(jobs.map((j) => j.id));
+      const next = new Set([...prev].filter((id) => ids.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [jobs]);
+
   const running = jobs?.filter((j) => j.status === 'RUNNING').length ?? 0;
+  const allSelected = !!jobs?.length && selected.size === jobs.length;
+
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
+  const toggleAll = () =>
+    setSelected(allSelected ? new Set() : new Set(jobs?.map((j) => j.id)));
+
+  const handleBatchDelete = async () => {
+    if (!selected.size) return;
+    if (!window.confirm(`确定删除选中的 ${selected.size} 个保种任务吗？运行中的任务会被停止。`)) return;
+    await batchRemove.mutateAsync([...selected]);
+    setSelected(new Set());
+  };
 
   return (
     <div className="space-y-4 sm:space-y-6">
@@ -50,16 +80,44 @@ export default function FakeSeedPage() {
         </div>
       </div>
 
+      {!!jobs?.length && (
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <label className="flex cursor-pointer items-center gap-2 text-fg-subtle">
+            <input type="checkbox" checked={allSelected} onChange={toggleAll}
+              className="h-4 w-4 cursor-pointer accent-accent" />
+            <span>全选</span>
+          </label>
+          {selected.size > 0 && (
+            <>
+              <span className="text-fg-subtle">已选 {selected.size} 项</span>
+              <button onClick={() => void handleBatchDelete()}
+                disabled={batchRemove.isPending}
+                className="btn-toolbar text-danger">
+                {batchRemove.isPending
+                  ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  : <Trash2 className="h-3.5 w-3.5" />}
+                批量删除
+              </button>
+              <button onClick={() => setSelected(new Set())} className="btn-toolbar">
+                <X className="h-3.5 w-3.5" />取消选择
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
       {isLoading ? <FakeSeedSkeleton /> : !jobs?.length ? <EmptyState /> : (
         <div className="space-y-2">
-          {jobs.map((job) => <JobRow key={job.id} job={job} />)}
+          {jobs.map((job) => <JobRow key={job.id} job={job} checked={selected.has(job.id)} onToggle={() => toggle(job.id)} />)}
         </div>
       )}
     </div>
   );
 }
 
-function JobRow({ job }: { job: FakeSeedJob }) {
+function JobRow({ job, checked, onToggle }: {
+  job: FakeSeedJob; checked: boolean; onToggle: () => void;
+}) {
   const stop = useStopFakeSeed();
   const remove = useRemoveFakeSeed();
   const cfg = STATUS[job.status] ?? STATUS.STOPPED;
@@ -69,8 +127,14 @@ function JobRow({ job }: { job: FakeSeedJob }) {
     : null;
 
   return (
-    <div className="bento-card flex flex-col gap-2 p-3.5 sm:flex-row sm:items-center sm:gap-3 sm:p-4">
+    <div className={cn(
+      'bento-card flex flex-col gap-2 p-3.5 sm:flex-row sm:items-center sm:gap-3 sm:p-4',
+      checked && 'ring-1 ring-accent',
+    )}>
       <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+        <input type="checkbox" checked={checked} onChange={onToggle}
+          aria-label="选择任务"
+          className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-accent sm:mt-0" />
         <div className={cn('mt-0.5 shrink-0 sm:mt-0', cfg.cls)}>{cfg.icon}</div>
         <div className="flex-1 min-w-0">
           <p className="truncate text-sm font-medium text-fg">{job.torrentName}</p>

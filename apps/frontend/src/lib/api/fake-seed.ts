@@ -26,3 +26,10 @@ export async function removeFakeSeed(id: string): Promise<{ id: string }> {
   const { data } = await apiClient.delete(`/v1/fake-seed/${id}`);
   return data;
 }
+
+export async function batchRemoveFakeSeed(
+  ids: string[],
+): Promise<{ ids: string[]; deleted: number }> {
+  const { data } = await apiClient.post('/v1/fake-seed/batch-delete', { ids });
+  return data;
+}
