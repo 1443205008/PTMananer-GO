@@ -92,9 +92,31 @@ func main() {
 	r.Use(middleware.Gzip())
 	r.Use(corsMiddleware(cfg.CorsOrigin))
 
-	// 无鉴权健康检查（docker healthcheck / 监控探针用）
+	// 存活探针：只表示进程在运行。
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+
+	// 就绪探针：检查 MySQL / Redis，依赖不可用时返回 503。
+	r.GET("/readyz", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		checks := gin.H{"database": "ok", "redis": "ok"}
+		ready := true
+		if err := pool.PingContext(ctx); err != nil {
+			checks["database"] = "error"
+			ready = false
+		}
+		if err := rdb.Ping(ctx).Err(); err != nil {
+			checks["redis"] = "error"
+			ready = false
+		}
+		if !ready {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"status": "degraded", "checks": checks})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"status": "ok", "checks": checks})
 	})
 
 	// 全局鉴权中间件

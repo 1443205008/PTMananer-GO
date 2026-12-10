@@ -334,7 +334,7 @@ func (s *Service) Update(id string, dto updateDTO) (AccountResponse, error) {
 			INSERT INTO TrackerCredential(id,accountId,encryptedApiKey,iv,authTag,createdAt,updatedAt)
 			VALUES(?,?,?,?,?,?,?)
 			ON DUPLICATE KEY UPDATE encryptedApiKey=VALUES(encryptedApiKey),iv=VALUES(iv),authTag=VALUES(authTag),updatedAt=NOW(3)`,
-			db.NewID(), id, enc.EncryptedAPIKey, enc.IV, enc.AuthTag, time.Now())
+			db.NewID(), id, enc.EncryptedAPIKey, enc.IV, enc.AuthTag, time.Now(), time.Now())
 		if err != nil {
 			return AccountResponse{}, err
 		}

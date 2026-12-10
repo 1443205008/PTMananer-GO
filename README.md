@@ -93,12 +93,13 @@ go test ./...
 | `JWT_SECRET` | 生产必填（缺省启动失败） | - |
 | `CREDENTIAL_ENCRYPTION_KEY` | API Key 加密 key（64 hex） | 必填 |
 | `BACKEND_PORT` | 监听端口 | 4000 |
+| `COOKIE_SECURE` | 强制会话 cookie 使用 `Secure`（HTTPS 请求会自动启用） | false |
 | `RUN_SEED` / `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` | 初始管理员 | false |
 | `MTEAM_BASE_URL` | M-Team API | https://api.m-team.cc |
 
 ## 功能
 
-管理员登录（JWT httpOnly cookie，5次/分/IP 登录限流）· M-Team 账户管理（API Key AES-256-GCM 加密）· 数据同步（profile/stats/每日快照/种子，队列异步+退避重试+失败告警）· 定时同步（启动即首跑，间隔可调）· 仪表盘 · 种子列表 · 站内搜索/制作组/下载 Token · 告警中心 · 模拟保种（bencode 解析 + tracker 上报，重启恢复）· 系统设置/每日自动清理 · gzip 压缩 · /healthz 健康检查
+管理员登录（JWT httpOnly cookie，5次/分/IP 登录限流）· M-Team 账户管理（API Key AES-256-GCM 加密）· 数据同步（profile/stats/每日快照/种子，队列异步+退避重试+失败告警）· 定时同步（启动即首跑，间隔可调）· 仪表盘 · 种子列表 · 站内搜索/制作组/下载 Token · 告警中心 · 模拟保种（bencode 解析 + tracker 上报，重启恢复）· 系统设置/每日自动清理 · gzip 压缩 · `/healthz` 存活检查 / `/readyz` 依赖就绪检查
 
 ## 安全约束
 

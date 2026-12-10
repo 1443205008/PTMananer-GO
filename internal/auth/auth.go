@@ -61,6 +61,27 @@ func isAllDigits(s string) bool {
 	return true
 }
 
+// cookieMaxAge 与 JWT 有效期保持一致，避免 cookie 和 token 谁先过期不一致。
+func cookieMaxAge(cfg *config.Config) int {
+	d := parseDuration(cfg.JWTExpiresIn)
+	if d <= 0 {
+		d = 7 * 24 * time.Hour
+	}
+	return int(d / time.Second)
+}
+
+// cookieSecure 在 HTTPS 请求上自动开启 Secure；COOKIE_SECURE=true 可强制开启
+// （例如 TLS 在反向代理终止且没有传 X-Forwarded-Proto 的场景）。
+func cookieSecure(c *gin.Context, cfg *config.Config) bool {
+	if cfg.CookieSecure {
+		return true
+	}
+	if c.Request.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https")
+}
+
 func (s *Service) Login(email, password string) (string, AuthUser, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	var id, hash, name *string
@@ -216,14 +237,16 @@ func LoginHandler(svc *Service, authCfg *config.Config) gin.HandlerFunc {
 			WriteError(c, err)
 			return
 		}
-		c.SetCookie(CookieName, token, 7*24*3600, "/", "", authCfg.CookieSecure, true)
+		c.SetSameSite(http.SameSiteLaxMode)
+		c.SetCookie(CookieName, token, cookieMaxAge(authCfg), "/", "", cookieSecure(c, authCfg), true)
 		c.JSON(http.StatusOK, gin.H{"user": user})
 	}
 }
 
 func LogoutHandler(authCfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		c.SetCookie(CookieName, "", -1, "/", "", authCfg.CookieSecure, true)
+		c.SetSameSite(http.SameSiteLaxMode)
+		c.SetCookie(CookieName, "", -1, "/", "", cookieSecure(c, authCfg), true)
 		c.JSON(http.StatusOK, gin.H{"success": true})
 	}
 }

@@ -1,6 +1,11 @@
 .env
+.env.*
+!.env.example
 *.exe
 ptmanager
 internal/web/frontend/*
 !internal/web/frontend/.gitkeep
 node_modules/
+.next/
+out/
+*.tsbuildinfo

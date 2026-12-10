@@ -1,0 +1,24 @@
+# 密钥与本地环境（绝不进构建上下文 / 构建缓存）
+.env
+.env.*
+!.env.example
+
+# 版本控制与编辑器
+.git
+.gitignore
+.github
+.idea
+.vscode
+
+# 依赖与构建产物
+node_modules
+**/node_modules
+apps/frontend/.next
+apps/frontend/out
+apps/frontend/tsconfig.tsbuildinfo
+**/*.tsbuildinfo
+coverage
+*.log
+
+# 前端 embed 目录由 Dockerfile 的多阶段构建填充
+internal/web/frontend
