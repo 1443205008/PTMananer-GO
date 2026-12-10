@@ -78,47 +78,64 @@ func (p *Provider) GetProfile(accountID string) (domain.TrackerProfile, error) {
 }
 
 func (p *Provider) GetStats(accountID string) (domain.TrackerStats, error) {
+	_, stats, err := p.GetProfileAndStats(accountID)
+	return stats, err
+}
+
+// GetProfileAndStats 一次拉取 profile，并复用它计算 stats，避免同一份资料请求两次。
+func (p *Provider) GetProfileAndStats(accountID string) (domain.TrackerProfile, domain.TrackerStats, error) {
 	apiKey, err := p.getDecryptedAPIKey(accountID)
 	if err != nil {
-		return domain.TrackerStats{}, err
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
 	}
 	member, err := p.fetchSelfProfile(apiKey)
 	if err != nil {
-		return domain.TrackerStats{}, err
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
 	}
 	uid, err := p.syncExternalUserID(accountID, member.ID)
 	if err != nil {
-		return domain.TrackerStats{}, err
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
 	}
 
-	seedingCount := p.fetchTorrentCount(apiKey, uid, "SEEDING")
-	time.Sleep(2 * time.Second) // 限速冷却
-	leechingCount := p.fetchTorrentCount(apiKey, uid, "LEECHING")
-
+	seedingCount, err := p.fetchTorrentCount(apiKey, uid, "SEEDING")
+	if err != nil {
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
+	}
+	leechingCount, err := p.fetchTorrentCount(apiKey, uid, "LEECHING")
+	if err != nil {
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
+	}
 	bonusHourlyRate := p.fetchBonusHourlyRate(apiKey, uid)
 
-	return ToStats(member, seedingCount, leechingCount, 0, bonusHourlyRate), nil
+	return ToProfile(member), ToStats(member, seedingCount, leechingCount, 0, bonusHourlyRate), nil
 }
 
 func (p *Provider) GetTorrents(accountID string) ([]domain.TrackerTorrent, error) {
-	seeding, err := p.GetSeedingTorrents(accountID)
+	torrents, _, err := p.GetTorrentsWithMeta(accountID)
+	return torrents, err
+}
+
+// GetTorrentsWithMeta 返回种子列表，并标记是否因分页上限被截断。
+func (p *Provider) GetTorrentsWithMeta(accountID string) ([]domain.TrackerTorrent, bool, error) {
+	seeding, seedingTruncated, err := p.fetchAllTorrents(accountID, "SEEDING")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	time.Sleep(3 * time.Second) // 连续请求冷却
-	leeching, err := p.GetLeechingTorrents(accountID)
+	leeching, leechingTruncated, err := p.fetchAllTorrents(accountID, "LEECHING")
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return append(seeding, leeching...), nil
+	return append(seeding, leeching...), seedingTruncated || leechingTruncated, nil
 }
 
 func (p *Provider) GetSeedingTorrents(accountID string) ([]domain.TrackerTorrent, error) {
-	return p.fetchAllTorrents(accountID, "SEEDING")
+	torrents, _, err := p.fetchAllTorrents(accountID, "SEEDING")
+	return torrents, err
 }
 
 func (p *Provider) GetLeechingTorrents(accountID string) ([]domain.TrackerTorrent, error) {
-	return p.fetchAllTorrents(accountID, "LEECHING")
+	torrents, _, err := p.fetchAllTorrents(accountID, "LEECHING")
+	return torrents, err
 }
 
 func (p *Provider) GetBonus(accountID string) (domain.BonusStats, error) {
@@ -304,7 +321,7 @@ func (p *Provider) fetchBonusHourlyRate(apiKey string, uid int) *float64 {
 }
 
 // fetchTorrentCount 获取指定查询类型的种子总数（pageSize=1，只读 total）
-func (p *Provider) fetchTorrentCount(apiKey string, uid int, queryType string) int {
+func (p *Provider) fetchTorrentCount(apiKey string, uid int, queryType string) (int, error) {
 	var result PageResult
 	body := map[string]interface{}{
 		"userid":     uid,
@@ -313,27 +330,28 @@ func (p *Provider) fetchTorrentCount(apiKey string, uid int, queryType string) i
 		"pageSize":   1,
 	}
 	if err := p.client.Request(EndpointMemberTorrentList, apiKey, body, &result, p.client.maxRetries); err != nil {
-		log.Printf("[mteam] fetchTorrentCount(%s) failed: %v → 0", queryType, err)
-		return 0
+		return 0, fmt.Errorf("fetchTorrentCount(%s): %w", queryType, err)
 	}
-	return toInt(result.Total.String())
+	return toInt(result.Total.String()), nil
 }
 
-// fetchAllTorrents 分页拉取全部种子（最大 100 页）
-func (p *Provider) fetchAllTorrents(accountID, queryType string) ([]domain.TrackerTorrent, error) {
+// fetchAllTorrents 分页拉取全部种子（最大 100 页），并返回是否因上限被截断。
+func (p *Provider) fetchAllTorrents(accountID, queryType string) ([]domain.TrackerTorrent, bool, error) {
 	apiKey, err := p.getDecryptedAPIKey(accountID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	uid, err := p.resolveUID(accountID, apiKey)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
+	const maxPages = 100
 	var all []domain.TrackerTorrent
+	truncated := false
 	pageSize := 100
 	pageNumber := 1
-	for pageNumber <= 100 {
+	for {
 		var result PageResult
 		body := map[string]interface{}{
 			"userid":     uid,
@@ -342,12 +360,12 @@ func (p *Provider) fetchAllTorrents(accountID, queryType string) ([]domain.Track
 			"pageSize":   pageSize,
 		}
 		if err := p.client.Request(EndpointMemberTorrentList, apiKey, body, &result, p.client.maxRetries); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		var items []TorrentItem
 		if len(result.Data) > 0 {
 			if err := json.Unmarshal(result.Data, &items); err != nil {
-				return nil, fmt.Errorf("parse torrent list: %w", err)
+				return nil, false, fmt.Errorf("parse torrent list: %w", err)
 			}
 		}
 		for i := range items {
@@ -362,9 +380,14 @@ func (p *Provider) fetchAllTorrents(accountID, queryType string) ([]domain.Track
 		if pageNumber >= totalPages || len(items) == 0 {
 			break
 		}
+		if pageNumber >= maxPages {
+			truncated = true
+			log.Printf("[mteam] %s torrent list has %d pages, truncated at %d", queryType, totalPages, maxPages)
+			break
+		}
 		pageNumber++
 	}
-	return all, nil
+	return all, truncated, nil
 }
 
 func (p *Provider) getDecryptedAPIKey(accountID string) (string, error) {

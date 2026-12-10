@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/1443205008/ptmanager-go/internal/db"
@@ -17,19 +18,36 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Queue 用 Redis List 实现的任务队列（替代 BullMQ，语义对齐：
-// 立即入队返回、异步消费、指数退避重试）。
+// Queue 用 Redis 实现的任务队列（替代 BullMQ，语义对齐：
+// 立即入队返回、异步消费、指数退避重试）。延迟重试落 Redis ZSET，重启不丢；
+// 按「任务类型 + 账户」加锁，避免同一账户重复排队。
 type Queue struct {
-	rdb *redis.Client
-	svc *Service
-	key string
+	rdb        *redis.Client
+	svc        *Service
+	key        string
+	retryKey   string
+	lockPrefix string
 }
 
+const (
+	syncQueueKey   = "ptmanager:sync:queue"
+	syncRetryKey   = "ptmanager:sync:retry"
+	syncLockPrefix = "ptmanager:sync:lock"
+	syncLockTTL    = time.Hour
+)
+
 func NewQueue(rdb *redis.Client, svc *Service) *Queue {
-	return &Queue{rdb: rdb, svc: svc, key: "ptmanager:sync:queue"}
+	return &Queue{
+		rdb:        rdb,
+		svc:        svc,
+		key:        syncQueueKey,
+		retryKey:   syncRetryKey,
+		lockPrefix: syncLockPrefix,
+	}
 }
 
 type Job struct {
+	JobID      string `json:"jobId,omitempty"`
 	Name       string `json:"name"` // account-stats | torrent-sync
 	AccountID  string `json:"accountId"`
 	Trigger    string `json:"trigger"` // manual | scheduled
@@ -37,14 +55,63 @@ type Job struct {
 	MaxAttempt int    `json:"maxAttempt"`
 }
 
-// Enqueue 入队（立即返回 jobId）
+func (q *Queue) lockKey(name, accountID string) string {
+	return q.lockPrefix + ":" + name + ":" + accountID
+}
+
+// Enqueue 入队（立即返回 jobId）。同账户同类型任务已在队列/执行/退避中时直接返回已有 jobId。
 func (q *Queue) Enqueue(ctx context.Context, name, accountID, trigger string, maxAttempts int) (string, error) {
 	jobID := fmt.Sprintf("%s:%s:%d", name, accountID, time.Now().UnixMilli())
-	payload, _ := json.Marshal(Job{Name: name, AccountID: accountID, Trigger: trigger, MaxAttempt: maxAttempts})
+	lockKey := q.lockKey(name, accountID)
+
+	acquired, err := q.rdb.SetNX(ctx, lockKey, jobID, syncLockTTL).Result()
+	if err != nil {
+		return "", err
+	}
+	if !acquired {
+		if existing, err := q.rdb.Get(ctx, lockKey).Result(); err == nil && existing != "" {
+			return existing, nil
+		}
+		return jobID, nil
+	}
+
+	payload, err := json.Marshal(Job{JobID: jobID, Name: name, AccountID: accountID, Trigger: trigger, MaxAttempt: maxAttempts})
+	if err != nil {
+		_ = q.rdb.Del(ctx, lockKey).Err()
+		return "", err
+	}
 	if err := q.rdb.RPush(ctx, q.key, payload).Err(); err != nil {
+		_ = q.rdb.Del(ctx, lockKey).Err()
 		return "", err
 	}
 	return jobID, nil
+}
+
+func (q *Queue) release(job Job) {
+	_ = q.rdb.Del(context.Background(), q.lockKey(job.Name, job.AccountID)).Err()
+}
+
+// promoteDueRetries 把到期重试从 ZSET 原子地搬回主队列。
+var promoteScript = redis.NewScript(`
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, 100)
+for _, v in ipairs(due) do
+  redis.call('ZREM', KEYS[1], v)
+  redis.call('RPUSH', KEYS[2], v)
+end
+return #due
+`)
+
+func (q *Queue) promoteDueRetries(ctx context.Context) {
+	n, err := promoteScript.Run(ctx, q.rdb, []string{q.retryKey, q.key}, time.Now().UnixMilli()).Int()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Printf("[queue] promote retries: %v", err)
+		}
+		return
+	}
+	if n > 0 {
+		log.Printf("[queue] promoted %d due retries", n)
+	}
 }
 
 // RunWorker 消费循环
@@ -55,7 +122,8 @@ func (q *Queue) RunWorker(ctx context.Context) {
 			return
 		default:
 		}
-		res, err := q.rdb.BLPop(ctx, 5*time.Second, q.key).Result()
+		q.promoteDueRetries(ctx)
+		res, err := q.rdb.BLPop(ctx, 2*time.Second, q.key).Result()
 		if err != nil {
 			if err != redis.Nil && ctx.Err() == nil {
 				log.Printf("[queue] BLPop error: %v", err)
@@ -75,10 +143,23 @@ func (q *Queue) RunWorker(ctx context.Context) {
 	}
 }
 
+func retryDelay(attempt int) time.Duration {
+	const maxDelay = 5 * time.Minute
+	delay := 5 * time.Second
+	for i := 1; i < attempt && delay < maxDelay; i++ {
+		delay *= 2
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	return delay
+}
+
 func (q *Queue) process(ctx context.Context, job Job) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[queue] panic in job %s: %v", job.Name, r)
+			q.release(job)
 		}
 	}()
 	var err error
@@ -89,25 +170,32 @@ func (q *Queue) process(ctx context.Context, job Job) {
 		err = q.svc.SyncTorrents(job.AccountID)
 	default:
 		log.Printf("[queue] unknown job name: %s", job.Name)
+		q.release(job)
 		return
 	}
 	if err != nil {
 		job.Attempts++
+		if job.MaxAttempt < 1 {
+			job.MaxAttempt = 1
+		}
 		if job.Attempts < job.MaxAttempt {
-			// 指数退避：5s * 2^(n-1)。每个 job 自己起定时器，到点只搬回自己
-			delay := time.Duration(5*(1<<(job.Attempts-1))) * time.Second
+			delay := retryDelay(job.Attempts)
 			log.Printf("[queue] job %s:%s failed (attempt %d/%d), retry in %v: %v",
 				job.Name, job.AccountID, job.Attempts, job.MaxAttempt, delay, err)
 			payload, _ := json.Marshal(job)
-			go func() {
-				time.Sleep(delay)
-				// 只把这个 job 搬回主队列（不再全局清空 retry 队列，避免提前唤醒别人的退避）
-				q.rdb.RPush(context.Background(), q.key, payload)
-			}()
+			// 用 Background：进程退出/ctx 取消时也尽量把重试写进 Redis。
+			if zerr := q.rdb.ZAdd(context.Background(), q.retryKey, redis.Z{
+				Score:  float64(time.Now().Add(delay).UnixMilli()),
+				Member: payload,
+			}).Err(); zerr != nil {
+				log.Printf("[queue] schedule retry failed: %v", zerr)
+				q.release(job)
+			}
 			return
 		}
 		log.Printf("[queue] job %s:%s failed permanently: %v", job.Name, job.AccountID, err)
 	}
+	q.release(job)
 }
 
 // ─── Scheduler：定时入队 ──────────────────────────────────────────────────
@@ -265,6 +353,40 @@ type SettingsService interface {
 	AlertEnabled(ctx context.Context) (bool, error)
 }
 
+// torrentsMetaProvider 可选接口：返回种子列表是否因分页上限被截断。
+// 截断时不能做陈旧数据清理，否则会把没拉到的种子误标为 STOPPED。
+type torrentsMetaProvider interface {
+	GetTorrentsWithMeta(accountID string) ([]domain.TrackerTorrent, bool, error)
+}
+
+// profileStatsProvider 可选接口：一次拉取 profile 并复用它计算 stats，避免重复请求。
+type profileStatsProvider interface {
+	GetProfileAndStats(accountID string) (domain.TrackerProfile, domain.TrackerStats, error)
+}
+
+func fetchProfileAndStats(p providers.TrackerProvider, accountID string) (domain.TrackerProfile, domain.TrackerStats, error) {
+	if ps, ok := p.(profileStatsProvider); ok {
+		return ps.GetProfileAndStats(accountID)
+	}
+	profile, err := p.GetProfile(accountID)
+	if err != nil {
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
+	}
+	stats, err := p.GetStats(accountID)
+	if err != nil {
+		return domain.TrackerProfile{}, domain.TrackerStats{}, err
+	}
+	return profile, stats, nil
+}
+
+func fetchTorrents(p providers.TrackerProvider, accountID string) ([]domain.TrackerTorrent, bool, error) {
+	if mp, ok := p.(torrentsMetaProvider); ok {
+		return mp.GetTorrentsWithMeta(accountID)
+	}
+	torrents, err := p.GetTorrents(accountID)
+	return torrents, false, err
+}
+
 // SyncAccountStats 同步单账户 profile + stats + 当日快照。
 func (s *Service) SyncAccountStats(accountID string) error {
 	ctx := context.Background()
@@ -294,8 +416,8 @@ func (s *Service) SyncAccountStats(accountID string) error {
 		return err
 	}
 
-	// 1. profile
-	profile, err := provider.GetProfile(accountID)
+	// 1. profile + stats（同一次 profile 请求，stats 复用其结果）
+	profile, stats, err := fetchProfileAndStats(provider, accountID)
 	if err != nil {
 		return fail(err)
 	}
@@ -307,10 +429,6 @@ func (s *Service) SyncAccountStats(accountID string) error {
 	}
 
 	// 2. stats upsert
-	stats, err := provider.GetStats(accountID)
-	if err != nil {
-		return fail(err)
-	}
 	_, err = s.pool.Exec(`
 		INSERT INTO TrackerStats(id,accountId,uploadBytes,downloadBytes,ratio,bonus,
 			seedingCount,seedingBytes,leechingCount,hitAndRunCount,roleId,levelName,
@@ -364,6 +482,39 @@ func (s *Service) upsertDailySnapshot(ctx context.Context, accountID string, sta
 	return err
 }
 
+// torrentUpsertBatch 每批行数：200 行 × 14 个占位符，远低于 MySQL 上限。
+const torrentUpsertBatch = 200
+
+// buildTorrentUpsert 构造多行 upsert，返回 SQL 与参数。
+func buildTorrentUpsert(accountID string, torrents []domain.TrackerTorrent, syncedAt time.Time) (string, []interface{}) {
+	if len(torrents) == 0 {
+		return "", nil
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`INSERT INTO TrackerTorrent(id,accountId,siteTorrentId,name,sizeBytes,status,
+		uploadedBytes,downloadedBytes,ratio,seedTimeSecs,leechTimeSecs,completedAt,lastActivityAt,syncedAt,createdAt,updatedAt)
+		VALUES `)
+	args := make([]interface{}, 0, len(torrents)*14)
+	for i, t := range torrents {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString("(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NOW(3),NOW(3))")
+		args = append(args,
+			db.NewID(), accountID, t.SiteTorrentID, t.Name, t.SizeBytes, string(t.Status),
+			t.UploadedBytes, t.DownloadedBytes, t.Ratio, t.SeedTimeSecs, t.LeechTimeSecs,
+			t.CompletedAt, t.LastActivityAt, syncedAt)
+	}
+	sb.WriteString(` ON DUPLICATE KEY UPDATE
+		name=VALUES(name),sizeBytes=VALUES(sizeBytes),status=VALUES(status),
+		uploadedBytes=VALUES(uploadedBytes),downloadedBytes=VALUES(downloadedBytes),ratio=VALUES(ratio),
+		seedTimeSecs=VALUES(seedTimeSecs),leechTimeSecs=VALUES(leechTimeSecs),
+		completedAt=VALUES(completedAt),lastActivityAt=VALUES(lastActivityAt),
+		syncedAt=VALUES(syncedAt),updatedAt=NOW(3)`)
+	return sb.String(), args
+}
+
 // SyncTorrents 同步种子列表（seeding + leeching）。
 func (s *Service) SyncTorrents(accountID string) error {
 	ctx := context.Background()
@@ -392,28 +543,43 @@ func (s *Service) SyncTorrents(accountID string) error {
 		return err
 	}
 
-	// M-Team getUserTorrentList 严格限速，冷却 8s
-	time.Sleep(8 * time.Second)
-	torrents, err := provider.GetTorrents(accountID)
+	// 客户端滑动窗口限速器会控制请求间隔，这里不再固定 sleep。
+	torrents, truncated, err := fetchTorrents(provider, accountID)
 	if err != nil {
 		return fail(err)
 	}
 
-	for _, t := range torrents {
-		if _, err := s.pool.Exec(`
-			INSERT INTO TrackerTorrent(id,accountId,siteTorrentId,name,sizeBytes,status,
-				uploadedBytes,downloadedBytes,ratio,seedTimeSecs,leechTimeSecs,completedAt,lastActivityAt,syncedAt,createdAt,updatedAt)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,NOW(),NOW(),NOW())
-			ON DUPLICATE KEY UPDATE
-				name=VALUES(name),sizeBytes=VALUES(sizeBytes),status=VALUES(status),
-				uploadedBytes=VALUES(uploadedBytes),downloadedBytes=VALUES(downloadedBytes),ratio=VALUES(ratio),
-				seedTimeSecs=VALUES(seedTimeSecs),leechTimeSecs=VALUES(leechTimeSecs),
-				completedAt=VALUES(completedAt),lastActivityAt=VALUES(lastActivityAt),syncedAt=NOW(3),updatedAt=NOW(3)`,
-			db.NewID(), accountID, t.SiteTorrentID, t.Name, t.SizeBytes, string(t.Status),
-			t.UploadedBytes, t.DownloadedBytes, t.Ratio, t.SeedTimeSecs, t.LeechTimeSecs,
-			t.CompletedAt, t.LastActivityAt); err != nil {
+	// 截断到毫秒：与 TIMESTAMP(3) 精度一致，避免 syncedAt < ? 把本批刚写入的行误判为陈旧。
+	syncedAt := time.Now().Truncate(time.Millisecond)
+	tx, err := s.pool.BeginTx(ctx, nil)
+	if err != nil {
+		return fail(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 批量 upsert，避免每行一次数据库往返。
+	for offset := 0; offset < len(torrents); offset += torrentUpsertBatch {
+		end := offset + torrentUpsertBatch
+		if end > len(torrents) {
+			end = len(torrents)
+		}
+		query, args := buildTorrentUpsert(accountID, torrents[offset:end], syncedAt)
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return fail(err)
 		}
+	}
+
+	// 本次没有返回的种子说明已停止做种/被删除，标记为 STOPPED。
+	// 列表被分页上限截断时跳过，避免误伤没拉到的数据。
+	if !truncated {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE TrackerTorrent SET status='STOPPED', updatedAt=NOW(3)
+			WHERE accountId=? AND status != 'STOPPED' AND (syncedAt IS NULL OR syncedAt < ?)`,
+			accountID, syncedAt); err != nil {
+			return fail(err)
+		}
+	} else {
+		log.Printf("[sync] torrent-sync %s truncated at %d rows, skip stale cleanup", accountID, len(torrents))
 	}
 
 	// 更新 seedingBytes：做种种子大小之和
@@ -423,8 +589,11 @@ func (s *Service) SyncTorrents(accountID string) error {
 			seedingBytes += t.SizeBytes
 		}
 	}
-	if _, err := s.pool.Exec(`
+	if _, err := tx.ExecContext(ctx, `
 		UPDATE TrackerStats SET seedingBytes=?, updatedAt=NOW() WHERE accountId=?`, seedingBytes, accountID); err != nil {
+		return fail(err)
+	}
+	if err := tx.Commit(); err != nil {
 		return fail(err)
 	}
 

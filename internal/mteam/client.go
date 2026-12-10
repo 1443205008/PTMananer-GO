@@ -72,18 +72,23 @@ type Client struct {
 	maxRetries int
 	httpClient *http.Client
 
-	mu         sync.Mutex
-	rateWindow []time.Time // 滑动窗口时间戳
-	rateLimit  int         // 每分钟
+	mu          sync.Mutex
+	rateWindow  []time.Time // 滑动窗口时间戳
+	rateLimit   int         // 每分钟
+	lastRequest time.Time   // 上一次请求时间，用于均匀间隔
 }
 
 func NewClient(cfg *config.Config) *Client {
+	rateLimit := cfg.MTeamRateLimitPerMin
+	if rateLimit <= 0 {
+		rateLimit = 30
+	}
 	return &Client{
 		baseURL:    cfg.MTeamBaseURL,
 		timeout:    time.Duration(cfg.MTeamTimeoutMs) * time.Millisecond,
 		maxRetries: cfg.MTeamMaxRetries,
 		httpClient: &http.Client{Timeout: time.Duration(cfg.MTeamTimeoutMs) * time.Millisecond},
-		rateLimit:  cfg.MTeamRateLimitPerMin,
+		rateLimit:  rateLimit,
 	}
 }
 
@@ -193,37 +198,46 @@ func (c *Client) backoffDelay(attempt int) time.Duration {
 	return base
 }
 
-// enforceRateLimit 滑动窗口 Rate Limiter（每分钟 N 次）
+// enforceRateLimit 滑动窗口 Rate Limiter（每分钟 N 次），并把请求均匀摊开。
+// 睡眠时释放锁，避免一个慢请求把搜索等交互请求一起堵住。
 func (c *Client) enforceRateLimit() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := time.Now()
-	window := time.Minute
+	const window = time.Minute
+	minInterval := window / time.Duration(c.rateLimit)
 
-	// 清除窗口外旧记录
+	for {
+		c.mu.Lock()
+		now := time.Now()
+		c.pruneRateWindow(now, window)
+
+		var wait time.Duration
+		if !c.lastRequest.IsZero() {
+			if d := minInterval - now.Sub(c.lastRequest); d > wait {
+				wait = d
+			}
+		}
+		if len(c.rateWindow) >= c.rateLimit {
+			if d := window - now.Sub(c.rateWindow[0]) + 50*time.Millisecond; d > wait {
+				wait = d
+			}
+		}
+		if wait <= 0 {
+			c.lastRequest = now
+			c.rateWindow = append(c.rateWindow, now)
+			c.mu.Unlock()
+			return
+		}
+		c.mu.Unlock()
+		time.Sleep(wait)
+	}
+}
+
+func (c *Client) pruneRateWindow(now time.Time, window time.Duration) {
+	cutoff := now.Add(-window)
 	i := 0
 	for ; i < len(c.rateWindow); i++ {
-		if c.rateWindow[i].After(now.Add(-window)) {
+		if c.rateWindow[i].After(cutoff) {
 			break
 		}
 	}
 	c.rateWindow = c.rateWindow[i:]
-
-	if len(c.rateWindow) >= c.rateLimit {
-		oldest := c.rateWindow[0]
-		wait := window - now.Sub(oldest) + 50*time.Millisecond
-		if wait > 0 {
-			time.Sleep(wait)
-		}
-		// 重新清理
-		now = time.Now()
-		i = 0
-		for ; i < len(c.rateWindow); i++ {
-			if c.rateWindow[i].After(now.Add(-window)) {
-				break
-			}
-		}
-		c.rateWindow = c.rateWindow[i:]
-	}
-	c.rateWindow = append(c.rateWindow, time.Now())
 }
