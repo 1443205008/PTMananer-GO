@@ -109,31 +109,26 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 		return SearchResponse{}, toSearchErr(err)
 	}
 
-	// 标记已在做种 / 保种中的种子：
-	// TrackerTorrent.SEEDING = 同步过来的真实做种；FakeSeedJob.RUNNING = 本地保种任务。
-	// 搜索页「保种」按钮依赖 isSeeding，只查 TrackerTorrent 会漏掉保种任务。
-	seeding := map[string]bool{}
-	rows, err := s.pool.Query(`
-		SELECT siteTorrentId FROM TrackerTorrent WHERE accountId=? AND status='SEEDING'
-		UNION
-		SELECT torrentId FROM FakeSeedJob WHERE accountId=? AND status='RUNNING'`,
-		accountID, accountID)
-	if err == nil {
-		defer rows.Close()
-		for rows.Next() {
-			var id string
-			_ = rows.Scan(&id)
-			seeding[id] = true
-		}
-		if err := rows.Err(); err != nil {
-			return SearchResponse{}, err
+	var rawItems []mteam.SearchTorrentItem
+	if len(result.Data) > 0 {
+		if err := jsonUnmarshal(result.Data, &rawItems); err != nil {
+			log.Printf("[search] 解析 M-Team 搜索结果失败: %v", err)
+			return SearchResponse{}, &apiErr{http.StatusBadGateway, "M-Team 返回数据格式异常，请稍后重试"}
 		}
 	}
 
-	var rawItems []mteam.SearchTorrentItem
-	if len(result.Data) > 0 {
-		_ = jsonUnmarshal(result.Data, &rawItems)
+	// 只查当前页种子，避免每次搜索全量扫描 TrackerTorrent / FakeSeedJob。
+	ids := make([]string, 0, len(rawItems))
+	for _, t := range rawItems {
+		if t.ID != "" {
+			ids = append(ids, t.ID)
+		}
 	}
+	seeding, err := s.seedingSet(ctx, accountID, ids)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+
 	items := make([]SearchItem, 0, len(rawItems))
 	for _, t := range rawItems {
 		item := SearchItem{
@@ -160,6 +155,61 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 		Page:     atoiDefault(result.PageNumber.String(), 1),
 		PageSize: atoiDefault(result.PageSize.String(), pageSize),
 	}, nil
+}
+
+// seedingSet 返回当前页中「已在做种 / 本地保种中」的种子 ID 集合。
+// TrackerTorrent.SEEDING = 同步过来的真实做种；FakeSeedJob.RUNNING = 本地保种任务。
+func (s *Service) seedingSet(ctx context.Context, accountID string, ids []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	in := strings.Repeat(",?", len(ids)-1)
+
+	torrentArgs := make([]interface{}, 0, len(ids)+1)
+	torrentArgs = append(torrentArgs, accountID)
+	fakeArgs := make([]interface{}, 0, len(ids)+1)
+	fakeArgs = append(fakeArgs, accountID)
+	for _, id := range ids {
+		torrentArgs = append(torrentArgs, id)
+		fakeArgs = append(fakeArgs, id)
+	}
+
+	rows, err := s.pool.QueryContext(ctx,
+		`SELECT siteTorrentId FROM TrackerTorrent WHERE accountId=? AND status='SEEDING' AND siteTorrentId IN (?`+in+`)`,
+		torrentArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	rows, err = s.pool.QueryContext(ctx,
+		`SELECT torrentId FROM FakeSeedJob WHERE accountId=? AND status='RUNNING' AND torrentId IN (?`+in+`)`,
+		fakeArgs...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = true
+	}
+	return out, rows.Err()
 }
 
 func (s *Service) GenDlToken(torrentID string) (map[string]string, error) {

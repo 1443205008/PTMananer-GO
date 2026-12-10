@@ -90,21 +90,32 @@ FROM FakeSeedJob f
 LEFT JOIN TrackerAccount a ON a.id = f.accountId
 LEFT JOIN TrackerSite s ON s.id = a.siteId`
 
-func (s *Service) getJob(ctx context.Context, id string) (*jobRow, error) {
+// rowScanner 兼容 *sql.Row 与 *sql.Rows。
+type rowScanner interface {
+	Scan(dest ...interface{}) error
+}
+
+func scanJobRow(sc rowScanner) (*jobRow, error) {
 	var r jobRow
-	err := s.pool.QueryRow(jobSelect+" WHERE f.id=?", id).Scan(
-		&r.id, &r.accountID, &r.torrentID, &r.torrentName, &r.infoHash, &r.trackerURL,
+	err := sc.Scan(&r.id, &r.accountID, &r.torrentID, &r.torrentName, &r.infoHash, &r.trackerURL,
 		&r.totalSize, &r.peerID, &r.peerKey, &r.port, &r.interval, &r.status,
 		&r.lastReportAt, &r.nextReportAt, &r.errorMessage, &r.createdAt,
 		&r.accountName, &r.siteCode, &r.siteName)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
 
+func (s *Service) getJob(ctx context.Context, id string) (*jobRow, error) {
+	r, err := scanJobRow(s.pool.QueryRow(jobSelect+" WHERE f.id=?", id))
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, &apiErr{http.StatusNotFound, "保种任务不存在"}
 		}
 		return nil, err
 	}
-	return &r, nil
+	return r, nil
 }
 
 func (r *jobRow) toResponse() FakeSeedJobResponse {
@@ -419,6 +430,19 @@ func sumLengths(info []byte) int64 {
 	return total
 }
 
+// parseTrackerFailure 解析 tracker 的 bencode 失败响应：d14:failure reason<len>:<msg>e
+func parseTrackerFailure(body []byte) (string, bool) {
+	key := []byte("14:failure reason")
+	if !bytes.Contains(body, key) {
+		return "", false
+	}
+	msg, err := bencodeStringForKey(body, key)
+	if err != nil || msg == "" {
+		return "未知错误", true
+	}
+	return msg, true
+}
+
 // parseTrackerInterval 从 tracker 响应解析 interval（60 < v < 86400）
 func parseTrackerInterval(buf []byte) (int, bool) {
 	key := []byte("8:interval")
@@ -444,6 +468,10 @@ func parseTrackerInterval(buf []byte) (int, bool) {
 // ─── tracker announce ─────────────────────────────────────────────────────
 
 func (s *Service) sendAnnounce(job *jobRow, event string) error {
+	return s.sendAnnounceTimeout(job, event, 20*time.Second)
+}
+
+func (s *Service) sendAnnounceTimeout(job *jobRow, event string, timeout time.Duration) error {
 	infoHashBytes, err := hex.DecodeString(job.infoHash)
 	if err != nil {
 		return err
@@ -469,7 +497,7 @@ func (s *Service) sendAnnounce(job *jobRow, event string) error {
 
 	req, _ := http.NewRequest(http.MethodGet, announceURL, nil)
 	req.Header.Set("User-Agent", "Transmission/2.92")
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -477,11 +505,12 @@ func (s *Service) sendAnnounce(job *jobRow, event string) error {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
-	// tracker 拒绝（bencode failure reason）：b"d14:failure reason..."
-	if idx := bytes.Index(body, []byte("failure reason")); idx != -1 {
-		reasonEnd := bytes.IndexByte(body[idx:], 'e')
-		msg := string(body[idx : idx+reasonEnd])
-		return fmt.Errorf("tracker 拒绝：%s", msg)
+	// tracker 拒绝（bencode failure reason）
+	if reason, ok := parseTrackerFailure(body); ok {
+		return fmt.Errorf("tracker 拒绝：%s", reason)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("tracker 返回 HTTP %d", resp.StatusCode)
 	}
 
 	if newInterval, ok := parseTrackerInterval(body); ok {
@@ -585,8 +614,17 @@ func (s *Service) Stop(id string) (map[string]string, error) {
 }
 
 func (s *Service) Remove(id string) (map[string]string, error) {
+	ctx := context.Background()
+	job, err := s.getJob(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	s.stopSession(id)
-	_, err := s.pool.Exec(`DELETE FROM FakeSeedJob WHERE id=?`, id)
+	// STOPPED 任务已经发过 stopped；其余任务删除前补发，避免 tracker 留幽灵 peer。
+	if job.status != "STOPPED" {
+		_ = s.sendAnnounce(job, "stopped")
+	}
+	_, err = s.pool.Exec(`DELETE FROM FakeSeedJob WHERE id=?`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -613,6 +651,7 @@ func (s *Service) RemoveMany(ids []string) (map[string]interface{}, error) {
 	for _, id := range uniq {
 		s.stopSession(id)
 	}
+	s.announceStopped(uniq)
 	var deleted int64
 	const chunk = 500
 	for i := 0; i < len(uniq); i += chunk {
@@ -635,6 +674,61 @@ func (s *Service) RemoveMany(ids []string) (map[string]interface{}, error) {
 		}
 	}
 	return map[string]interface{}{"ids": uniq, "deleted": deleted}, nil
+}
+
+// announceStopped 批量删除前补发 event=stopped（并发上限 16，单请求 5 秒超时），
+// 避免 tracker 侧留下幽灵 peer。上报失败只记日志，不影响删除结果。
+func (s *Service) announceStopped(ids []string) {
+	const (
+		chunk       = 500
+		concurrency = 16
+		timeout     = 5 * time.Second
+	)
+	for i := 0; i < len(ids); i += chunk {
+		end := i + chunk
+		if end > len(ids) {
+			end = len(ids)
+		}
+		part := ids[i:end]
+		args := make([]interface{}, len(part))
+		for j, id := range part {
+			args[j] = id
+		}
+		q := jobSelect + ` WHERE f.id IN (?` + strings.Repeat(",?", len(part)-1) + `) AND f.status != 'STOPPED'`
+		rows, err := s.pool.Query(q, args...)
+		if err != nil {
+			log.Printf("[fakeseed] 查询待停种任务失败: %v", err)
+			continue
+		}
+		var jobs []*jobRow
+		for rows.Next() {
+			job, err := scanJobRow(rows)
+			if err != nil {
+				log.Printf("[fakeseed] 读取待停种任务失败: %v", err)
+				continue
+			}
+			jobs = append(jobs, job)
+		}
+		if err := rows.Err(); err != nil {
+			log.Printf("[fakeseed] 读取待停种任务失败: %v", err)
+		}
+		rows.Close()
+
+		sem := make(chan struct{}, concurrency)
+		var wg sync.WaitGroup
+		for _, job := range jobs {
+			wg.Add(1)
+			go func(job *jobRow) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if err := s.sendAnnounceTimeout(job, "stopped", timeout); err != nil {
+					log.Printf("[fakeseed] 停种上报失败 job=%s: %v", job.id, err)
+				}
+			}(job)
+		}
+		wg.Wait()
+	}
 }
 
 func (s *Service) List(accountID string) ([]FakeSeedJobResponse, error) {

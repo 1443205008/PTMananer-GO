@@ -6,7 +6,9 @@ import (
 	"database/sql"
 	"log"
 	"net/http"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/1443205008/ptmanager-go/internal/config"
 	"github.com/1443205008/ptmanager-go/internal/db"
@@ -142,37 +144,16 @@ func (s *Service) Update(ctx context.Context, dto map[string]interface{}) (Syste
 		return SystemSettings{}, err
 	}
 
+	// 先整体校验，全部通过后再写库，避免部分设置已生效、后面又报错。
+	validated := make(map[string]string, len(dto))
 	for k, v := range dto {
-		if _, ok := Defaults[k]; !ok {
-			return SystemSettings{}, &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
+		strVal, err := validateSetting(k, v)
+		if err != nil {
+			return SystemSettings{}, err
 		}
-		var strVal string
-		switch t := v.(type) {
-		case bool:
-			if !boolKeys[k] {
-				return SystemSettings{}, &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
-			}
-			strVal = boolToStr(t)
-		case float64:
-			if !intKeys[k] {
-				return SystemSettings{}, &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
-			}
-			if t != float64(int(t)) {
-				return SystemSettings{}, &apiErr{http.StatusBadRequest, "取值必须为整数：" + k}
-			}
-			// 范围校验（对齐 TS 版 class-validator @Min/@Max）
-			if rng, ok := intRanges[k]; ok && (int(t) < rng[0] || int(t) > rng[1]) {
-				return SystemSettings{}, &apiErr{http.StatusBadRequest, "取值超出范围：" + k}
-			}
-			strVal = itoa(int(t))
-			if allowed, ok := allowedInts[k]; ok && !intIn(int(t), allowed) {
-				return SystemSettings{}, &apiErr{http.StatusBadRequest, "不支持的取值：" + k}
-			}
-		case string:
-			strVal = t
-		default:
-			return SystemSettings{}, &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
-		}
+		validated[k] = strVal
+	}
+	for k, strVal := range validated {
 		if _, err := s.pool.Exec("INSERT INTO SystemSetting(id,userId,`key`,`value`,createdAt,updatedAt) "+
 			"VALUES(?,?,?,?,NOW(3),NOW(3)) "+
 			"ON DUPLICATE KEY UPDATE `value`=VALUES(`value`), updatedAt=NOW(3)",
@@ -181,6 +162,60 @@ func (s *Service) Update(ctx context.Context, dto map[string]interface{}) (Syste
 		}
 	}
 	return s.Get(ctx)
+}
+
+// validateSetting 校验并规范化单个设置项，杜绝把 "abc" 写进整数设置这类脏数据。
+func validateSetting(k string, v interface{}) (string, error) {
+	if _, ok := Defaults[k]; !ok {
+		return "", &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
+	}
+
+	switch t := v.(type) {
+	case bool:
+		if !boolKeys[k] {
+			return "", &apiErr{http.StatusBadRequest, "该设置需要字符串/数值：" + k}
+		}
+		return boolToStr(t), nil
+
+	case float64:
+		if !intKeys[k] {
+			return "", &apiErr{http.StatusBadRequest, "该设置需要字符串/布尔值：" + k}
+		}
+		if t != float64(int(t)) {
+			return "", &apiErr{http.StatusBadRequest, "取值必须为整数：" + k}
+		}
+		// 范围校验（对齐 TS 版 class-validator @Min/@Max）
+		if rng, ok := intRanges[k]; ok && (int(t) < rng[0] || int(t) > rng[1]) {
+			return "", &apiErr{http.StatusBadRequest, "取值超出范围：" + k}
+		}
+		if allowed, ok := allowedInts[k]; ok && !intIn(int(t), allowed) {
+			return "", &apiErr{http.StatusBadRequest, "不支持的取值：" + k}
+		}
+		return itoa(int(t)), nil
+
+	case string:
+		switch k {
+		case "systemName":
+			name := strings.TrimSpace(t)
+			if name == "" {
+				return "", &apiErr{http.StatusBadRequest, "系统名称不能为空"}
+			}
+			if utf8.RuneCountInString(name) > 50 {
+				return "", &apiErr{http.StatusBadRequest, "系统名称不能超过 50 个字符"}
+			}
+			return name, nil
+		case "timezone":
+			if _, err := time.LoadLocation(t); err != nil {
+				return "", &apiErr{http.StatusBadRequest, "无效的时区：" + t}
+			}
+			return t, nil
+		default:
+			return "", &apiErr{http.StatusBadRequest, "该设置需要数值/布尔值：" + k}
+		}
+
+	default:
+		return "", &apiErr{http.StatusBadRequest, "不支持的系统设置：" + k}
+	}
 }
 
 func (s *Service) Reset(ctx context.Context) (SystemSettings, error) {

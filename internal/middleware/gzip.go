@@ -4,68 +4,120 @@ import (
 	"compress/gzip"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 )
 
-// Gzip 压缩响应（>=1KB 且 Accept-Encoding 允许时）。
-// 用自定义实现而非 gin-contrib/gzip：零依赖、只压缩 JSON/HTML/JS/CSS。
+// minCompressSize 以下的响应不压缩：省下的字节还不够 gzip 头和 CPU 开销。
+const minCompressSize = 1024
+
+// gzipWriter 先缓冲响应，等 Content-Type 和大小确定后再决定是否压缩。
+// 不能在 handler 执行前判断：那时 handler 还没设置 Content-Type。
 type gzipWriter struct {
 	gin.ResponseWriter
-	zw *gzip.Writer
+	gz         *gzip.Writer
+	buf        []byte
+	decided    bool
+	compress   bool
+	started    bool
+	headerSent bool
+}
+
+func (w *gzipWriter) WriteHeaderNow() {
+	w.headerSent = true
+	w.ResponseWriter.WriteHeaderNow()
 }
 
 func (w *gzipWriter) Write(data []byte) (int, error) {
-	return w.zw.Write(data)
+	if !w.decided {
+		w.decided = true
+		// 头已经发给客户端时无法再加 Content-Encoding，只能原样输出。
+		w.compress = !w.headerSent && isCompressibleContentType(w.Header().Get("Content-Type"))
+		if w.compress {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Add("Vary", "Accept-Encoding")
+			// 压缩后长度会变，让 net/http 重新计算或走 chunked。
+			w.Header().Del("Content-Length")
+		}
+	}
+	if !w.compress {
+		return w.ResponseWriter.Write(data)
+	}
+
+	if !w.started {
+		w.buf = append(w.buf, data...)
+		if len(w.buf) < minCompressSize {
+			return len(data), nil
+		}
+		// 超过阈值，开始压缩并输出已缓冲的内容。
+		w.started = true
+		w.gz = gzip.NewWriter(w.ResponseWriter)
+		if _, err := w.gz.Write(w.buf); err != nil {
+			return 0, err
+		}
+		w.buf = nil
+		return len(data), nil
+	}
+	return w.gz.Write(data)
 }
 
 func (w *gzipWriter) WriteString(s string) (int, error) {
-	return w.zw.Write([]byte(s))
+	return w.Write([]byte(s))
 }
 
-func shouldCompress(c *gin.Context) bool {
-	if !strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
-		return false
+// finalize 在 handler 结束后调用：小响应撤销压缩，直接原样写出。
+func (w *gzipWriter) finalize() {
+	if !w.compress {
+		return
 	}
-	reqMethod := c.Request.Method
-	if reqMethod == http.MethodHead {
-		return false
+	if !w.started {
+		if w.headerSent {
+			// 头已按 gzip 发出，即使内容很小也必须压完，否则响应不完整。
+			w.started = true
+			w.gz = gzip.NewWriter(w.ResponseWriter)
+			_, _ = w.gz.Write(w.buf)
+			_ = w.gz.Close()
+			w.buf = nil
+			return
+		}
+		// 头还没发出，可以安全地去掉压缩相关字段。
+		w.Header().Del("Content-Encoding")
+		w.Header().Set("Content-Length", strconv.Itoa(len(w.buf)))
+		if len(w.buf) > 0 {
+			_, _ = w.ResponseWriter.Write(w.buf)
+		}
+		w.buf = nil
+		return
 	}
-	// 只压可压缩类型（JSON API 响应、HTML、静态资源）
-	ct := c.Writer.Header().Get("Content-Type")
+	_ = w.gz.Close()
+}
+
+func isCompressibleContentType(ct string) bool {
 	ct = strings.ToLower(strings.TrimSpace(strings.Split(ct, ";")[0]))
 	switch {
-	case ct == "",
-		strings.HasPrefix(ct, "application/json"),
+	case strings.HasPrefix(ct, "application/json"),
 		strings.HasPrefix(ct, "text/"),
 		strings.HasPrefix(ct, "application/javascript"),
+		strings.HasPrefix(ct, "application/xml"),
 		strings.HasPrefix(ct, "image/svg+xml"):
 		return true
 	}
 	return false
 }
 
-const minCompressSize = 1024
-
-// Gzip 中间件：小响应不值得压缩开销，用 buffer 阈值判断
+// Gzip 压缩可压缩类型且超过 1KB 的响应。
 func Gzip() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if !shouldCompress(c) {
+		if c.Request.Method == http.MethodHead || !strings.Contains(c.GetHeader("Accept-Encoding"), "gzip") {
 			c.Next()
 			return
 		}
 
-		gz := gzip.NewWriter(c.Writer)
-		defer gz.Close()
-
-		c.Writer = &gzipWriter{c.Writer, gz}
-		c.Header("Content-Encoding", "gzip")
-		// 代理层（NGINX 等）不要再动
-		c.Header("Vary", "Accept-Encoding")
-		// 已设 immutable 长缓存的资源体积大，交由代理/CDN 处理；这里去掉 Content-Length（会变）
-		c.Header("Content-Length", "")
-
+		gw := &gzipWriter{ResponseWriter: c.Writer}
+		c.Writer = gw
+		defer gw.finalize()
 		c.Next()
 	}
 }
