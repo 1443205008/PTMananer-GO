@@ -18,7 +18,17 @@
 
 ## 部署
 
-**方式一：拉镜像（推荐，零构建）**——main 分支每次推送，GitHub Actions 自动构建并发布到 GHCR：
+**方式一：拉镜像（推荐，零构建）**——main 分支每次推送，GitHub Actions 自动构建并发布到 GHCR；打 `v*` tag 会额外发布版本号标签：
+
+```bash
+# 先按下方「快速开始」创建 .env，再执行：
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+```
+
+镜像为 `ghcr.io/1443205008/ptmananer-go:latest`（目前仅 linux/amd64）。首次使用需在 GitHub 仓库 Packages 设置里把 package 设为 public，或先 `docker login ghcr.io`。
+
+不用 compose 时，也可以 `docker run`，但需自行提供 MySQL 和 Redis：
 
 ```bash
 docker run -d --name ptmanager \
@@ -28,8 +38,6 @@ docker run -d --name ptmanager \
   -e RUN_SEED=true -e SEED_ADMIN_PASSWORD=... \
   -p 4000:4000 ghcr.io/1443205008/ptmananer-go:latest
 ```
-
-（首次使用需在 GitHub 仓库 Packages 设置里把 package 设为 public，或先 docker login ghcr.io）
 
 **方式二：本地构建**（改了代码想立即验证）：
 
@@ -50,6 +58,10 @@ CREDENTIAL_ENCRYPTION_KEY=    # openssl rand -hex 32
 SEED_ADMIN_PASSWORD=change-me-admin
 EOF
 
+# 拉取远程镜像部署（推荐）
+docker compose -f docker-compose.prod.yml up -d
+
+# 或本地构建
 docker compose up -d --build
 
 # 打开 http://localhost:4000
