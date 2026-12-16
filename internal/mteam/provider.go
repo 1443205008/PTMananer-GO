@@ -210,6 +210,23 @@ func (p *Provider) GenDlToken(accountID, torrentID string) (string, error) {
 	return token, nil
 }
 
+// GetTorrentDetail 获取单个种子详情（createdDate / size / team / seeders）。
+func (p *Provider) GetTorrentDetail(accountID, torrentID string) (*SearchTorrentItem, error) {
+	apiKey, err := p.getDecryptedAPIKey(accountID)
+	if err != nil {
+		return nil, err
+	}
+	id, err := strconv.Atoi(torrentID)
+	if err != nil {
+		return nil, fmt.Errorf("invalid torrentId: %s", torrentID)
+	}
+	var item SearchTorrentItem
+	if err := p.client.RequestForm(EndpointTorrentDetail, apiKey, map[string]string{"id": strconv.Itoa(id)}, &item); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
 // GetTeamList 制作组列表
 func (p *Provider) GetTeamList(accountID string) ([]Team, error) {
 	apiKey, err := p.getDecryptedAPIKey(accountID)

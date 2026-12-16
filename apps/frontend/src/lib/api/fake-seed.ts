@@ -29,12 +29,20 @@ export async function listRunningFakeSeedIds(accountId?: string): Promise<string
   return data;
 }
 
+export interface StartFakeSeedMeta {
+  createdDate?: string | null;
+  seeders?: number;
+  isOfficial?: boolean;
+}
+
 export async function startFakeSeed(
-  accountId: string, torrentId: string, torrentName: string,
+  accountId: string, torrentId: string, torrentName: string, meta?: StartFakeSeedMeta,
 ): Promise<FakeSeedJob> {
-  const { data } = await apiClient.post<FakeSeedJob>('/v1/fake-seed', {
-    accountId, torrentId, torrentName,
-  });
+  const body: Record<string, unknown> = { accountId, torrentId, torrentName };
+  if (meta?.createdDate) body.createdDate = meta.createdDate;
+  if (meta?.seeders != null) body.seeders = meta.seeders;
+  if (meta?.isOfficial != null) body.isOfficial = meta.isOfficial;
+  const { data } = await apiClient.post<FakeSeedJob>('/v1/fake-seed', body);
   return data;
 }
 

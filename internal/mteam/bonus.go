@@ -299,18 +299,16 @@ func (b *BonusBaseline) EstimateTorrentDelta(item *SearchTorrentItem, official b
 	return b.EstimateDelta(toBigInt(item.Size), seeders, parseMTeamDate(item.CreatedDate), official, now)
 }
 
-// EstimateDelta 估算新增一个种子后的边际时魔增量。
-//
-// 基础做种值只计入前 50 个种子；官方种子加成不受此上限约束。
-func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *time.Time, official bool, now time.Time) float64 {
+// seedFactor 计算单个种子的大小（GB）、时间因子与稀缺因子。
+// seeders 为站点当前做种人数，不含即将加入的你。
+func (b *BonusBaseline) seedFactor(sizeBytes int64, seeders int, createdAt *time.Time, now time.Time) (sizeGB, timeFactor, scarcity float64, ok bool) {
 	if b == nil || sizeBytes <= 0 {
-		return 0
+		return 0, 0, 0, false
 	}
-	sizeGB := float64(sizeBytes) / (1024 * 1024 * 1024)
+	sizeGB = float64(sizeBytes) / (1024 * 1024 * 1024)
 	if sizeGB <= 0 {
-		return 0
+		return 0, 0, 0, false
 	}
-
 	t0 := b.T0
 	if t0 <= 0 {
 		t0 = DefaultBonusT0
@@ -327,20 +325,30 @@ func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *t
 			weeks = 0
 		}
 	}
-	timeFactor := 1 - math.Pow(10, -weeks/t0)
+	timeFactor = 1 - math.Pow(10, -weeks/t0)
 	if timeFactor < 0 {
 		timeFactor = 0
 	} else if timeFactor > 1 {
 		timeFactor = 1
 	}
 
-	// 搜索结果里的 seeders 不含即将加入的你；做种人数加 1 后再计算稀缺因子。
 	if seeders < 1 {
 		seeders = 1
 	} else {
 		seeders++
 	}
-	scarcity := 1 + math.Sqrt2*math.Pow(10, -float64(seeders-1)/(n0-1))
+	scarcity = 1 + math.Sqrt2*math.Pow(10, -float64(seeders-1)/(n0-1))
+	return sizeGB, timeFactor, scarcity, true
+}
+
+// EstimateDelta 估算新增一个种子后的边际时魔增量。
+//
+// 基础做种值只计入前 50 个种子；官方种子加成不受此上限约束。
+func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *time.Time, official bool, now time.Time) float64 {
+	sizeGB, timeFactor, scarcity, ok := b.seedFactor(sizeBytes, seeders, createdAt, now)
+	if !ok {
+		return 0
+	}
 
 	wA := timeFactor * sizeGB * scarcity
 	baseOld := b.BaseBonus
@@ -392,6 +400,68 @@ func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *t
 		return 0
 	}
 	return delta
+}
+
+// EstimateShare 估算单个已保种种子在当前每小时魔力中的大致贡献。
+// 与 EstimateDelta 的「新增边际增量」不同，这里按基础做种值/官方加成的权重
+// 分摊当前基线，因此达到 50 个做种上限时仍能得到非零的大致贡献。
+func (b *BonusBaseline) EstimateShare(sizeBytes int64, seeders int, createdAt *time.Time, official bool, now time.Time) float64 {
+	sizeGB, timeFactor, scarcity, ok := b.seedFactor(sizeBytes, seeders, createdAt, now)
+	if !ok {
+		return 0
+	}
+	// 尚无做种基线时退化为新增边际估算，避免所有种子都是 0。
+	if b.BaseBonus <= 0 && b.A <= 0 {
+		return b.EstimateDelta(sizeBytes, seeders, createdAt, official, now)
+	}
+
+	wA := timeFactor * sizeGB * scarcity
+	baseShare := 0.0
+	if b.BaseBonus > 0 && b.A > 0 {
+		ratio := wA / b.A
+		if ratio > 1 {
+			ratio = 1
+		}
+		baseShare = b.BaseBonus * ratio
+	}
+
+	fixedShare := 0.0
+	if b.FixedIncluded {
+		if b.SeedingCount > 0 {
+			fixedShare = b.FixedSeedingBonus / float64(b.SeedingCount)
+		} else if b.FixedBonusPerSeed > 0 {
+			fixedShare = b.FixedBonusPerSeed
+		}
+	}
+
+	modifier := 0.0
+	if b.AllBonus > 0 && b.OtherBonus > 0 {
+		modifier = b.OtherBonus / b.AllBonus
+	}
+	total := (baseShare + fixedShare) * (1 + modifier)
+
+	if official {
+		wP := timeFactor * scarcity * math.Pow(sizeGB, 1.5)
+		if wP > 0 {
+			if b.BaseBonus > 0 && b.OfficialBonus > 0 {
+				pSquare := math.Pow(100*b.OfficialBonus/b.BaseBonus, 2)
+				if pSquare > 0 {
+					ratio := wP / pSquare
+					if ratio > 1 {
+						ratio = 1
+					}
+					total += b.OfficialBonus * ratio
+				}
+			} else if b.BaseBonus > 0 {
+				// 当前没有官方种子时，按新增官方种子带来的潜在加成估算。
+				total += b.BaseBonus * math.Sqrt(wP) / 100
+			}
+		}
+	}
+	if total < 0 || math.IsNaN(total) || math.IsInf(total, 0) {
+		return 0
+	}
+	return total
 }
 
 // BaseBonusForA 计算基础时魔 B0·(2/π)·arctan(A/L)。

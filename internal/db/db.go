@@ -295,6 +295,12 @@ var migrations = []string{
 		"UNIQUE KEY `FakeSeedJob_infoHash_key` (`infoHash`)," +
 		"CONSTRAINT `FakeSeedJob_accountId_fkey` FOREIGN KEY (`accountId`) REFERENCES `TrackerAccount`(`id`) ON DELETE CASCADE" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;",
+	// 20261216000000_add_fake_seed_job_meta
+	"ALTER TABLE `FakeSeedJob` " +
+		"ADD COLUMN `torrentCreatedDate` VARCHAR(32) NULL," +
+		"ADD COLUMN `seeders` INT NOT NULL DEFAULT 0," +
+		"ADD COLUMN `isOfficial` BOOLEAN NOT NULL DEFAULT FALSE," +
+		"ADD COLUMN `metaFetchedAt` TIMESTAMP(3) NULL;",
 }
 
 var migrationNames = []string{
@@ -302,6 +308,7 @@ var migrationNames = []string{
 	"20260808055557_add_bonus_hourly_rate",
 	"20260808115854_add_joined_at",
 	"20260808131359_add_fake_seed_job",
+	"20261216000000_add_fake_seed_job_meta",
 }
 
 // Migrate 逐条执行幂等 DDL。

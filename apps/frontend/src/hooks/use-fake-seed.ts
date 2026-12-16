@@ -3,7 +3,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   listFakeSeedJobs, listRunningFakeSeedIds, startFakeSeed, stopFakeSeed, removeFakeSeed, batchRemoveFakeSeed,
-  type FetchFakeSeedJobsParams,
+  type FetchFakeSeedJobsParams, type StartFakeSeedMeta,
 } from '@/lib/api/fake-seed';
 
 const KEY = ['fake-seed'];
@@ -27,9 +27,9 @@ export function useRunningFakeSeedIds(accountId?: string) {
 export function useStartFakeSeed() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ accountId, torrentId, torrentName }: {
-      accountId: string; torrentId: string; torrentName: string;
-    }) => startFakeSeed(accountId, torrentId, torrentName),
+    mutationFn: ({ accountId, torrentId, torrentName, meta }: {
+      accountId: string; torrentId: string; torrentName: string; meta?: StartFakeSeedMeta;
+    }) => startFakeSeed(accountId, torrentId, torrentName, meta),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: KEY });
       void qc.invalidateQueries({ queryKey: ['search-torrents'] });

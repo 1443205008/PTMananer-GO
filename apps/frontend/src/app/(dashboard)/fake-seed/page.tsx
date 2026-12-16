@@ -1,11 +1,11 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw, X, Filter } from 'lucide-react';
+import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw, X, Filter, Zap } from 'lucide-react';
 import { useFakeSeedJobs, useStopFakeSeed, useRemoveFakeSeed, useBatchRemoveFakeSeed } from '@/hooks/use-fake-seed';
 import { useAccounts } from '@/hooks/use-accounts';
 import { useSettings } from '@/hooks/use-settings';
-import { formatBytes, formatRelativeTime } from '@/lib/formatters';
+import { formatBytes, formatBonusRate, formatRelativeTime } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
 import type { FakeSeedJob, FakeSeedStatus } from '@/types/api';
 
@@ -230,6 +230,14 @@ function JobRow({ job, checked, onToggle }: {
               {job.siteName ?? job.siteCode ?? '未知站点'} · {job.accountName ?? job.accountId}
             </span>
             <span className="whitespace-nowrap">{formatBytes(BigInt(job.totalSize))}</span>
+            {job.bonusDelta != null && (
+              <span
+                className="flex items-center gap-0.5 whitespace-nowrap text-accent-violet"
+                title={`按当前时魔基线和 M-Team 公式估算，该种子每小时约贡献 ${formatBonusRate(job.bonusDelta)} 魔力${job.status === 'RUNNING' ? '（含官方种子加成）' : '（若保持保种，含官方种子加成）'}`}
+              >
+                <Zap className="h-3 w-3 shrink-0" />约 {formatBonusRate(job.bonusDelta)}/h
+              </span>
+            )}
             {job.lastReportAt && (
               <span className="whitespace-nowrap">上次上报 {formatRelativeTime(job.lastReportAt)}</span>
             )}

@@ -42,6 +42,9 @@ func toInt(s string) int {
 	return n
 }
 
+// ParseMTeamDate 解析 M-Team 日期字符串，供其他模块复用。
+func ParseMTeamDate(s *string) *time.Time { return parseMTeamDate(s) }
+
 // parseMTeamDate 解析 'YYYY-MM-DD HH:MM:SS'（无时区，实际为 UTC+8）。
 // 返回 nil 表示无有效日期。
 func parseMTeamDate(s *string) *time.Time {

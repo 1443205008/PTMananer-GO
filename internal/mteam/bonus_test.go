@@ -295,6 +295,57 @@ func TestEstimateDeltaOfficial(t *testing.T) {
 	}
 }
 
+func TestEstimateShare(t *testing.T) {
+	const sizeGB = 100.0
+	now := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	created := now.Add(-4 * 7 * 24 * time.Hour) // 时间因子 0.9
+	scarcity := 1 + math.Sqrt2*math.Pow(10, -1/(DefaultBonusN0-1))
+	wA := 0.9 * sizeGB * scarcity
+	wP := 0.9 * scarcity * math.Pow(sizeGB, 1.5)
+	base := BaseBonusForA(wA, DefaultBonusB0, DefaultBonusL)
+	officialBonus := base * math.Sqrt(wP) / 100
+	fixed := 0.7
+	other := 0.5
+	all := base + fixed
+
+	b := &BonusBaseline{
+		A: wA, SeedingCount: 1,
+		BaseBonus: base, AllBonus: all,
+		FixedSeedingBonus: fixed, FixedBonusPerSeed: 0.7, MaxFixedSeeds: 10, FixedIncluded: true,
+		OfficialBonus: officialBonus, OtherBonus: other,
+		FinalBonus: all + other + officialBonus,
+		T0:         DefaultBonusT0, N0: DefaultBonusN0, B0: DefaultBonusB0, L: DefaultBonusL,
+	}
+	sizeBytes := int64(sizeGB * 1024 * 1024 * 1024)
+
+	got := b.EstimateShare(sizeBytes, 1, &created, true, now)
+	want := all + other + officialBonus
+	if math.Abs(got-want) > 1e-9 {
+		t.Fatalf("official share = %v, want %v", got, want)
+	}
+	got = b.EstimateShare(sizeBytes, 1, &created, false, now)
+	if math.Abs(got-(all+other)) > 1e-9 {
+		t.Fatalf("non-official share = %v, want %v", got, all+other)
+	}
+
+	// 达到 50 个上限时按权重分摊仍应有非零贡献。
+	noFixed := *b
+	noFixed.FixedIncluded = false
+	noFixed.SeedingCount = BonusSeedLimit
+	capped := noFixed.EstimateShare(sizeBytes, 1, &created, false, now)
+	if math.Abs(capped-base*(1+other/all)) > 1e-9 || capped <= 0 {
+		t.Fatalf("capped share = %v, want %v", capped, base*(1+other/all))
+	}
+
+	// 没有任何做种基线时退化为边际估算，至少官方种子应有非零值。
+	zero := &BonusBaseline{T0: DefaultBonusT0, N0: DefaultBonusN0, B0: DefaultBonusB0, L: DefaultBonusL}
+	zeroShare := zero.EstimateShare(sizeBytes, 1, &created, true, now)
+	zeroDelta := zero.EstimateDelta(sizeBytes, 1, &created, true, now)
+	if math.Abs(zeroShare-zeroDelta) > 1e-9 || zeroShare <= 0 {
+		t.Fatalf("zero baseline share = %v, want %v", zeroShare, zeroDelta)
+	}
+}
+
 func TestEstimateTorrentDelta(t *testing.T) {
 	a := 100.0
 	base := BaseBonusForA(a, DefaultBonusB0, DefaultBonusL)

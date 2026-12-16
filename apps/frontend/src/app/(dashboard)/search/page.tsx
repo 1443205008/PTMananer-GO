@@ -340,7 +340,14 @@ function TorrentRow({ torrent, accountId, isFakeSeeding }: {
 
   async function handleSeed() {
     if (!accountId) return;
-    await seedMutation.mutateAsync({ accountId, torrentId: torrent.id, torrentName: torrent.name });
+    await seedMutation.mutateAsync({
+      accountId, torrentId: torrent.id, torrentName: torrent.name,
+      meta: {
+        createdDate: torrent.createdDate,
+        seeders: torrent.seeders,
+        isOfficial: torrent.isOfficial,
+      },
+    });
   }
 
   const seedDone = seedMutation.isSuccess || torrent.isSeeding || isFakeSeeding;

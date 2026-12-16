@@ -193,6 +193,8 @@ export interface FakeSeedJob {
   nextReportAt?: string | null;
   errorMessage?: string | null;
   createdAt: string;
+  /** 按当前时魔基线估算的该种子每小时魔力贡献；无法估算时为 null */
+  bonusDelta?: number | null;
 }
 
 export interface FakeSeedJobListResponse {

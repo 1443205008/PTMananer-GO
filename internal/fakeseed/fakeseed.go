@@ -22,6 +22,7 @@ import (
 
 	"github.com/1443205008/ptmanager-go/internal/config"
 	"github.com/1443205008/ptmanager-go/internal/db"
+	"github.com/1443205008/ptmanager-go/internal/mteam"
 	"github.com/1443205008/ptmanager-go/internal/providers"
 
 	"github.com/gin-gonic/gin"
@@ -34,10 +35,34 @@ type Service struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session // jobID → session
+
+	bonusMu    sync.Mutex
+	bonusCache map[string]bonusCacheEntry
+
+	metaMu          sync.Mutex
+	metaRunning     bool
+	metaLastAttempt time.Time
+}
+
+type bonusCacheEntry struct {
+	baseline *mteam.BonusBaseline
+	expires  time.Time
+}
+
+type bonusBaselineProvider interface {
+	GetBonusBaseline(accountID string) (*mteam.BonusBaseline, error)
+}
+
+type torrentDetailProvider interface {
+	GetTorrentDetail(accountID, torrentID string) (*mteam.SearchTorrentItem, error)
 }
 
 func NewService(pool *sql.DB, registry *providers.Registry, cfg *config.Config) *Service {
-	return &Service{pool: pool, registry: registry, cfg: cfg, sessions: map[string]*session{}}
+	return &Service{
+		pool: pool, registry: registry, cfg: cfg,
+		sessions:   map[string]*session{},
+		bonusCache: map[string]bonusCacheEntry{},
+	}
 }
 
 type session struct {
@@ -62,6 +87,8 @@ type FakeSeedJobResponse struct {
 	NextReportAt *string `json:"nextReportAt"`
 	ErrorMessage *string `json:"errorMessage"`
 	CreatedAt    string  `json:"createdAt"`
+	// BonusDelta 该种子预计每小时的魔力贡献（按当前时魔基线估算）。
+	BonusDelta *float64 `json:"bonusDelta"`
 }
 
 // ListResponse 保种任务分页列表。
@@ -90,6 +117,10 @@ type jobRow struct {
 	lastReportAt, nextReportAt                                  *time.Time
 	errorMessage                                                *string
 	createdAt                                                   *time.Time
+	torrentCreatedDate                                          *string
+	seeders                                                     int
+	isOfficial                                                  bool
+	metaFetchedAt                                               *time.Time
 	accountName, siteCode, siteName                             *string
 }
 
@@ -97,6 +128,7 @@ const jobSelect = `
 SELECT f.id, f.accountId, f.torrentId, f.torrentName, f.infoHash, f.trackerUrl,
        f.totalSize, f.peerId, f.peerKey, f.port, f.interval, f.status,
        f.lastReportAt, f.nextReportAt, f.errorMessage, f.createdAt,
+       f.torrentCreatedDate, f.seeders, f.isOfficial, f.metaFetchedAt,
        a.accountName, s.code, s.name
 FROM FakeSeedJob f
 LEFT JOIN TrackerAccount a ON a.id = f.accountId
@@ -112,6 +144,7 @@ func scanJobRow(sc rowScanner) (*jobRow, error) {
 	err := sc.Scan(&r.id, &r.accountID, &r.torrentID, &r.torrentName, &r.infoHash, &r.trackerURL,
 		&r.totalSize, &r.peerID, &r.peerKey, &r.port, &r.interval, &r.status,
 		&r.lastReportAt, &r.nextReportAt, &r.errorMessage, &r.createdAt,
+		&r.torrentCreatedDate, &r.seeders, &r.isOfficial, &r.metaFetchedAt,
 		&r.accountName, &r.siteCode, &r.siteName)
 	if err != nil {
 		return nil, err
@@ -155,8 +188,35 @@ func fmtTime(t *time.Time) *string {
 	return &s
 }
 
-// StartByTorrentID 启动保种
+// StartMetadata 可选种子元数据（来自搜索结果），用于估算保种时魔。
+type StartMetadata struct {
+	CreatedDate *string
+	Seeders     int
+	IsOfficial  bool
+}
+
+// normalizeStartMeta 校验并整理元数据；缺少有效 createdDate 时返回 ok=false。
+func normalizeStartMeta(meta *StartMetadata) (createdDate string, seeders int, isOfficial bool, ok bool) {
+	if meta == nil || meta.CreatedDate == nil {
+		return "", 0, false, false
+	}
+	trimmed := strings.TrimSpace(*meta.CreatedDate)
+	if mteam.ParseMTeamDate(&trimmed) == nil {
+		return "", 0, false, false
+	}
+	if meta.Seeders > 0 {
+		seeders = meta.Seeders
+	}
+	return trimmed, seeders, meta.IsOfficial, true
+}
+
+// StartByTorrentID 启动保种（不带种子元数据，稍后由后台补全）。
 func (s *Service) StartByTorrentID(accountID, torrentID, torrentName string) (FakeSeedJobResponse, error) {
+	return s.StartByTorrentIDWithMeta(accountID, torrentID, torrentName, nil)
+}
+
+// StartByTorrentIDWithMeta 启动保种，并记录种子元数据用于时魔估算。
+func (s *Service) StartByTorrentIDWithMeta(accountID, torrentID, torrentName string, meta *StartMetadata) (FakeSeedJobResponse, error) {
 	ctx := context.Background()
 
 	// 已存在则复启
@@ -167,6 +227,10 @@ func (s *Service) StartByTorrentID(accountID, torrentID, torrentName string) (Fa
 		_ = s.pool.QueryRow(`SELECT status FROM FakeSeedJob WHERE id=?`, existingID).Scan(&status)
 		if status == "RUNNING" {
 			return FakeSeedJobResponse{}, &apiErr{http.StatusConflict, "该种子已在保种中"}
+		}
+		if createdDate, seeders, official, ok := normalizeStartMeta(meta); ok {
+			_, _ = s.pool.Exec(`UPDATE FakeSeedJob SET torrentCreatedDate=?, seeders=?, isOfficial=?, metaFetchedAt=NOW(3), updatedAt=NOW(3) WHERE id=?`,
+				createdDate, seeders, official, existingID)
 		}
 		job, err := s.getJob(ctx, existingID)
 		if err != nil {
@@ -202,12 +266,25 @@ func (s *Service) StartByTorrentID(accountID, torrentID, torrentName string) (Fa
 		}
 	}
 
+	var metaCreated interface{}
+	var metaSeeders int
+	var metaOfficial bool
+	var metaFetched interface{}
+	if createdDate, seeders, official, ok := normalizeStartMeta(meta); ok {
+		metaCreated = createdDate
+		metaSeeders = seeders
+		metaOfficial = official
+		metaFetched = time.Now().UTC()
+	}
+
 	jobID := db.NewID()
 	_, err = s.pool.Exec("INSERT INTO FakeSeedJob(id,accountId,torrentId,torrentName,infoHash,trackerUrl,"+
-		"totalSize,peerId,peerKey,port,status,`interval`,createdAt,updatedAt) "+
-		"VALUES(?,?,?,?,?,?,?,?,?,34567,'STOPPED',300,NOW(3),NOW(3))",
+		"totalSize,peerId,peerKey,port,status,`interval`,createdAt,updatedAt,"+
+		"torrentCreatedDate,seeders,isOfficial,metaFetchedAt) "+
+		"VALUES(?,?,?,?,?,?,?,?,?,34567,'STOPPED',300,NOW(3),NOW(3),?,?,?,?)",
 		jobID, accountID, torrentID, torrentName, parsed.infoHash, parsed.trackerURL,
-		parsed.totalSize, genPeerID(), genKey())
+		parsed.totalSize, genPeerID(), genKey(),
+		metaCreated, metaSeeders, metaOfficial, metaFetched)
 	if err != nil {
 		return FakeSeedJobResponse{}, err
 	}
@@ -785,25 +862,185 @@ func (s *Service) List(accountID, status string, page, limit int) (ListResponse,
 	if err != nil {
 		return ListResponse{}, err
 	}
-	defer rows.Close()
-	out := []FakeSeedJobResponse{}
+	var list []jobRow
+	missingMeta := false
 	for rows.Next() {
 		var r jobRow
 		if err := rows.Scan(&r.id, &r.accountID, &r.torrentID, &r.torrentName, &r.infoHash, &r.trackerURL,
 			&r.totalSize, &r.peerID, &r.peerKey, &r.port, &r.interval, &r.status,
 			&r.lastReportAt, &r.nextReportAt, &r.errorMessage, &r.createdAt,
+			&r.torrentCreatedDate, &r.seeders, &r.isOfficial, &r.metaFetchedAt,
 			&r.accountName, &r.siteCode, &r.siteName); err != nil {
+			rows.Close()
 			return ListResponse{}, err
 		}
-		out = append(out, r.toResponse())
+		if r.metaFetchedAt == nil {
+			missingMeta = true
+		}
+		list = append(list, r)
 	}
 	if err := rows.Err(); err != nil {
+		rows.Close()
 		return ListResponse{}, err
+	}
+	rows.Close()
+
+	out := make([]FakeSeedJobResponse, 0, len(list))
+	now := time.Now()
+	for i := range list {
+		r := &list[i]
+		resp := r.toResponse()
+		if r.torrentCreatedDate != nil {
+			if created := mteam.ParseMTeamDate(r.torrentCreatedDate); created != nil {
+				siteCode := ""
+				if r.siteCode != nil {
+					siteCode = *r.siteCode
+				}
+				if baseline := s.bonusBaseline(r.accountID, siteCode); baseline != nil {
+					delta := baseline.EstimateShare(r.totalSize, r.seeders, created, r.isOfficial, now)
+					resp.BonusDelta = &delta
+				}
+			}
+		}
+		out = append(out, resp)
+	}
+	if missingMeta {
+		s.triggerMetaBackfill()
 	}
 	return ListResponse{
 		Data: out, Total: total, Page: page, Limit: limit,
 		TotalCount: totalCount, RunningCount: runningCount,
 	}, nil
+}
+
+// bonusBaseline 获取账户时魔基线，并在内存中缓存 1 分钟。
+func (s *Service) bonusBaseline(accountID, siteCode string) *mteam.BonusBaseline {
+	if accountID == "" || siteCode == "" {
+		return nil
+	}
+	now := time.Now()
+	s.bonusMu.Lock()
+	if entry, ok := s.bonusCache[accountID]; ok && now.Before(entry.expires) {
+		s.bonusMu.Unlock()
+		return entry.baseline
+	}
+	s.bonusMu.Unlock()
+
+	var baseline *mteam.BonusBaseline
+	if p, err := s.registry.Get(siteCode); err == nil {
+		if bp, ok := p.(bonusBaselineProvider); ok {
+			if b, err := bp.GetBonusBaseline(accountID); err != nil {
+				log.Printf("[fakeseed] 获取时魔基线失败 account=%s: %v", accountID, err)
+			} else {
+				baseline = b
+			}
+		}
+	}
+	s.bonusMu.Lock()
+	s.bonusCache[accountID] = bonusCacheEntry{baseline: baseline, expires: time.Now().Add(time.Minute)}
+	s.bonusMu.Unlock()
+	return baseline
+}
+
+// triggerMetaBackfill 为缺少元数据的旧任务异步补全 createdDate / seeders / isOfficial。
+func (s *Service) triggerMetaBackfill() {
+	s.metaMu.Lock()
+	if s.metaRunning || time.Since(s.metaLastAttempt) < 5*time.Minute {
+		s.metaMu.Unlock()
+		return
+	}
+	s.metaRunning = true
+	s.metaMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.metaMu.Lock()
+			s.metaRunning = false
+			s.metaLastAttempt = time.Now()
+			s.metaMu.Unlock()
+		}()
+		s.enrichMissingMetadata()
+	}()
+}
+
+func (s *Service) markMetaFetched(id string) {
+	_, _ = s.pool.Exec(`UPDATE FakeSeedJob SET metaFetchedAt=NOW(3), updatedAt=NOW(3) WHERE id=?`, id)
+}
+
+func (s *Service) enrichMissingMetadata() {
+	rows, err := s.pool.Query(`
+SELECT f.id, f.accountId, f.torrentId, COALESCE(s.code,'')
+FROM FakeSeedJob f
+LEFT JOIN TrackerAccount a ON a.id = f.accountId
+LEFT JOIN TrackerSite s ON s.id = a.siteId
+WHERE f.metaFetchedAt IS NULL
+ORDER BY f.createdAt DESC
+LIMIT 200`)
+	if err != nil {
+		log.Printf("[fakeseed] 查询待补全元数据任务失败: %v", err)
+		return
+	}
+	type missingJob struct{ id, accountID, torrentID, siteCode string }
+	var jobs []missingJob
+	for rows.Next() {
+		var j missingJob
+		if err := rows.Scan(&j.id, &j.accountID, &j.torrentID, &j.siteCode); err != nil {
+			rows.Close()
+			log.Printf("[fakeseed] 读取待补全元数据任务失败: %v", err)
+			return
+		}
+		jobs = append(jobs, j)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		log.Printf("[fakeseed] 遍历待补全元数据任务失败: %v", err)
+		return
+	}
+
+	for _, j := range jobs {
+		if j.siteCode == "" {
+			s.markMetaFetched(j.id)
+			continue
+		}
+		p, err := s.registry.Get(j.siteCode)
+		if err != nil {
+			s.markMetaFetched(j.id)
+			continue
+		}
+		dp, ok := p.(torrentDetailProvider)
+		if !ok {
+			s.markMetaFetched(j.id)
+			continue
+		}
+		item, err := dp.GetTorrentDetail(j.accountID, j.torrentID)
+		if err != nil || item == nil {
+			log.Printf("[fakeseed] 获取种子详情失败 job=%s: %v", j.id, err)
+			s.markMetaFetched(j.id)
+			continue
+		}
+		created := mteam.ParseMTeamDate(item.CreatedDate)
+		if created == nil {
+			s.markMetaFetched(j.id)
+			continue
+		}
+		seeders := 0
+		if item.Status != nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(item.Status.Seeders)); err == nil && n > 0 {
+				seeders = n
+			}
+		}
+		official := false
+		if item.Team != nil && strings.TrimSpace(*item.Team) != "" {
+			official = mteam.IsOfficialTeamValue(*item.Team)
+		} else {
+			official = mteam.IsOfficialTorrentName(item.Name)
+		}
+		createdDate := strings.TrimSpace(*item.CreatedDate)
+		if _, err := s.pool.Exec(`UPDATE FakeSeedJob SET torrentCreatedDate=?, seeders=?, isOfficial=?, metaFetchedAt=NOW(3), updatedAt=NOW(3) WHERE id=?`,
+			createdDate, seeders, official, j.id); err != nil {
+			log.Printf("[fakeseed] 写入种子元数据失败 job=%s: %v", j.id, err)
+		}
+	}
 }
 
 // RunningTorrentIDs 返回运行中的保种任务对应的种子 ID，供搜索页标记「保种中」。
@@ -953,15 +1190,28 @@ func RunningIDsHandler(svc *Service) gin.HandlerFunc {
 func StartHandler(svc *Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var body struct {
-			AccountID   string `json:"accountId" binding:"required"`
-			TorrentID   string `json:"torrentId" binding:"required"`
-			TorrentName string `json:"torrentName"`
+			AccountID   string  `json:"accountId" binding:"required"`
+			TorrentID   string  `json:"torrentId" binding:"required"`
+			TorrentName string  `json:"torrentName"`
+			CreatedDate *string `json:"createdDate"`
+			Seeders     *int    `json:"seeders"`
+			IsOfficial  *bool   `json:"isOfficial"`
 		}
 		if err := c.ShouldBindJSON(&body); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"statusCode": 400, "message": "参数不合法"})
 			return
 		}
-		resp, err := svc.StartByTorrentID(body.AccountID, body.TorrentID, body.TorrentName)
+		var meta *StartMetadata
+		if body.CreatedDate != nil || body.Seeders != nil || body.IsOfficial != nil {
+			meta = &StartMetadata{CreatedDate: body.CreatedDate}
+			if body.Seeders != nil {
+				meta.Seeders = *body.Seeders
+			}
+			if body.IsOfficial != nil {
+				meta.IsOfficial = *body.IsOfficial
+			}
+		}
+		resp, err := svc.StartByTorrentIDWithMeta(body.AccountID, body.TorrentID, body.TorrentName, meta)
 		if err != nil {
 			writeErr(c, err)
 			return

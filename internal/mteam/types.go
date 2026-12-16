@@ -175,6 +175,7 @@ const (
 	EndpointMemberCrimeRecords = "/api/member/getCrimeRecords"
 	EndpointMyBonus            = "/api/tracker/mybonus"
 	EndpointTorrentSearch      = "/api/torrent/search"
+	EndpointTorrentDetail      = "/api/torrent/detail"
 	EndpointGenDlToken         = "/api/torrent/genDlToken"
 	EndpointTeamList           = "/api/torrent/teamList"
 )
