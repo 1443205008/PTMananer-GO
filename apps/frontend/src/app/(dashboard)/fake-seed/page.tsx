@@ -1,12 +1,13 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw, X } from 'lucide-react';
+import { Sprout, Square, Trash2, Loader2, Clock, CheckCircle2, AlertCircle, RefreshCw, X, Filter } from 'lucide-react';
 import { useFakeSeedJobs, useStopFakeSeed, useRemoveFakeSeed, useBatchRemoveFakeSeed } from '@/hooks/use-fake-seed';
 import { useAccounts } from '@/hooks/use-accounts';
+import { useSettings } from '@/hooks/use-settings';
 import { formatBytes, formatRelativeTime } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
-import type { FakeSeedJob } from '@/types/api';
+import type { FakeSeedJob, FakeSeedStatus } from '@/types/api';
 
 const STATUS: Record<string, { label: string; icon: React.ReactNode; cls: string }> = {
   RUNNING: { label: '保种中', icon: <Sprout className="h-3.5 w-3.5" />, cls: 'text-success' },
@@ -14,26 +15,46 @@ const STATUS: Record<string, { label: string; icon: React.ReactNode; cls: string
   ERROR:   { label: '错误',   icon: <AlertCircle className="h-3.5 w-3.5" />, cls: 'text-danger' },
 };
 
+const STATUS_OPTIONS: { value: FakeSeedStatus | ''; label: string }[] = [
+  { value: '', label: '全部状态' },
+  { value: 'RUNNING', label: '保种中' },
+  { value: 'STOPPED', label: '已停止' },
+  { value: 'ERROR', label: '错误' },
+];
+
 export default function FakeSeedPage() {
   const [accountId, setAccountId] = useState('');
+  const [status, setStatus] = useState<FakeSeedStatus | ''>('');
+  const [page, setPage] = useState(1);
   const { data: jobs, isLoading, refetch, isFetching } = useFakeSeedJobs(accountId || undefined);
   const { data: accounts } = useAccounts();
+  const { data: settings } = useSettings();
 
   const batchRemove = useBatchRemoveFakeSeed();
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  // 数据刷新 / 切换账号后，剔除已不存在的选中项
+  const pageSize = settings?.defaultPageSize ?? 20;
+  const filteredJobs = (jobs ?? []).filter((j) => !status || j.status === status);
+  const totalPages = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const pagedJobs = filteredJobs.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+
+  // 数据刷新 / 切换账号或状态后，剔除已不存在或不在当前筛选中的选中项
   useEffect(() => {
     if (!jobs) return;
+    const ids = new Set(jobs.filter((j) => !status || j.status === status).map((j) => j.id));
     setSelected((prev) => {
-      const ids = new Set(jobs.map((j) => j.id));
       const next = new Set([...prev].filter((id) => ids.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [jobs]);
+  }, [jobs, status]);
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
 
   const running = jobs?.filter((j) => j.status === 'RUNNING').length ?? 0;
-  const allSelected = !!jobs?.length && selected.size === jobs.length;
+  const allSelected = pagedJobs.length > 0 && pagedJobs.every((j) => selected.has(j.id));
 
   const toggle = (id: string) =>
     setSelected((prev) => {
@@ -42,7 +63,15 @@ export default function FakeSeedPage() {
       return next;
     });
   const toggleAll = () =>
-    setSelected(allSelected ? new Set() : new Set(jobs?.map((j) => j.id)));
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (allSelected) {
+        pagedJobs.forEach((j) => next.delete(j.id));
+      } else {
+        pagedJobs.forEach((j) => next.add(j.id));
+      }
+      return next;
+    });
 
   const handleBatchDelete = async () => {
     if (!selected.size) return;
@@ -58,13 +87,25 @@ export default function FakeSeedPage() {
           <h2 className="text-lg font-semibold text-fg">保种管理</h2>
           <p className="mt-0.5 text-sm text-fg-subtle">
             {running} 个运行中 · 共 {jobs?.length ?? 0} 个任务
+            {status ? ` · 当前筛选 ${filteredJobs.length} 个` : ''}
           </p>
         </div>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:shrink-0">
+        <div className="flex items-center gap-2 sm:shrink-0">
+          <button onClick={() => void refetch()} className="btn-toolbar flex-1 sm:flex-none">
+            <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+        <div className="flex items-center gap-2">
+          <Filter className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
           <select
             value={accountId}
-            onChange={(event) => setAccountId(event.target.value)}
-            className="field sm:max-w-56"
+            onChange={(event) => { setAccountId(event.target.value); setPage(1); setSelected(new Set()); }}
+            className="field sm:w-auto sm:max-w-56"
           >
             <option value="">全部站点账号</option>
             {accounts?.map((account) => (
@@ -73,19 +114,26 @@ export default function FakeSeedPage() {
               </option>
             ))}
           </select>
-          <button onClick={() => void refetch()} className="btn-toolbar">
-            <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} />
-            刷新
-          </button>
+        </div>
+        <div className="seg-bar">
+          {STATUS_OPTIONS.map((opt) => (
+            <button
+              key={opt.value}
+              onClick={() => { setStatus(opt.value); setPage(1); }}
+              className={cn('seg-btn', status === opt.value ? 'seg-btn-active' : 'seg-btn-idle')}
+            >
+              {opt.label}
+            </button>
+          ))}
         </div>
       </div>
 
-      {!!jobs?.length && (
+      {filteredJobs.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <label className="flex cursor-pointer items-center gap-2 text-fg-subtle">
             <input type="checkbox" checked={allSelected} onChange={toggleAll}
               className="h-4 w-4 cursor-pointer accent-accent" />
-            <span>全选</span>
+            <span>{totalPages > 1 ? '全选本页' : '全选'}</span>
           </label>
           {selected.size > 0 && (
             <>
@@ -107,9 +155,41 @@ export default function FakeSeedPage() {
       )}
 
       {isLoading ? <FakeSeedSkeleton /> : !jobs?.length ? <EmptyState /> : (
-        <div className="space-y-2">
-          {jobs.map((job) => <JobRow key={job.id} job={job} checked={selected.has(job.id)} onToggle={() => toggle(job.id)} />)}
-        </div>
+        filteredJobs.length === 0 ? (
+          <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
+            <p className="text-sm text-fg-subtle">没有符合筛选条件的保种任务</p>
+            <button onClick={() => { setStatus(''); setPage(1); }} className="btn-toolbar">
+              <X className="h-3.5 w-3.5" />清除筛选
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="space-y-2">
+              {pagedJobs.map((job) => <JobRow key={job.id} job={job} checked={selected.has(job.id)} onToggle={() => toggle(job.id)} />)}
+            </div>
+            {totalPages > 1 && (
+              <div className="flex items-center justify-center gap-3">
+                <button
+                  onClick={() => setPage(Math.max(1, currentPage - 1))}
+                  disabled={currentPage <= 1}
+                  className="btn-toolbar min-w-[88px]"
+                >
+                  上一页
+                </button>
+                <span className="shrink-0 text-xs tabular-nums text-fg-subtle">
+                  {currentPage} / {totalPages}
+                </span>
+                <button
+                  onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+                  disabled={currentPage >= totalPages}
+                  className="btn-toolbar min-w-[88px]"
+                >
+                  下一页
+                </button>
+              </div>
+            )}
+          </>
+        )
       )}
     </div>
   );
