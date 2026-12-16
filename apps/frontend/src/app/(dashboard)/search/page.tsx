@@ -350,15 +350,20 @@ function TorrentRow({ torrent, accountId, isFakeSeeding }: {
   const seedDone = seedMutation.isSuccess || torrent.isSeeding || isFakeSeeding;
   const seedError = seedMutation.error as Error | null;
   const bonusDelta = torrent.bonusDelta;
+  const bonusCapped = torrent.bonusCapped === true;
   const bonusLabel = torrent.isSeeding
     ? '已计入'
     : bonusDelta != null
-      ? (bonusDelta > 0 ? `+${formatBonusRate(bonusDelta)}/h` : '≈0/h')
+      ? (bonusDelta > 0
+        ? `+${formatBonusRate(bonusDelta)}/h`
+        : bonusCapped && !torrent.isOfficial ? '已达上限' : '≈0/h')
       : null;
   const bonusTitle = torrent.isSeeding
     ? '该种子已在做种，当前时魔已包含它的贡献'
     : bonusDelta != null
-      ? `预计：开始做种后每小时魔力约增加 ${formatBonusRate(bonusDelta)}${torrent.isOfficial ? '（含官方种子加成）' : ''}，按 M-Team 官方公式估算。`
+      ? (bonusDelta <= 0 && bonusCapped && !torrent.isOfficial
+        ? '当前做种数已达到基础魔力 50 个上限：新增非官方种子不再增加基础做种魔力，官方种子加成不受此限制。'
+        : `预计：开始做种后每小时魔力约增加 ${formatBonusRate(bonusDelta)}${torrent.isOfficial ? '（含官方种子加成）' : ''}，按 M-Team 官方公式估算。`)
       : undefined;
 
   return (

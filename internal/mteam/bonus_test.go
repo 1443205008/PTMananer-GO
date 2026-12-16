@@ -2,6 +2,7 @@ package mteam
 
 import (
 	"math"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -24,6 +25,11 @@ func TestIsOfficialTorrent(t *testing.T) {
 		{"team TnP", SearchTorrentItem{Team: strPtr("TnP")}, true},
 		{"team BMDru", SearchTorrentItem{Team: strPtr("BMDru")}, true},
 		{"team MWEB", SearchTorrentItem{Team: strPtr("MWEB")}, true},
+		{"team ID 9 MTeam", SearchTorrentItem{Team: strPtr("9")}, true},
+		{"team ID 43 TPTV", SearchTorrentItem{Team: strPtr("43")}, true},
+		{"team ID 44 MWeb", SearchTorrentItem{Team: strPtr("44")}, true},
+		{"team ID with spaces", SearchTorrentItem{Team: strPtr(" 9 ")}, true},
+		{"non-official team ID wins over name", SearchTorrentItem{Team: strPtr("30"), Name: "Movie-MTeam"}, false},
 		{"team non-official wins over name", SearchTorrentItem{Team: strPtr("FRDS"), Name: "Movie-MTeam"}, false},
 		{"name suffix MTeam", SearchTorrentItem{Name: "Movie.2024.1080p.BluRay.x264-MTeam"}, true},
 		{"name suffix BMDru", SearchTorrentItem{Name: "Movie.2024.1080p-BMDru"}, true},
@@ -41,29 +47,54 @@ func TestIsOfficialTorrent(t *testing.T) {
 }
 
 func TestParseBonusBaseline(t *testing.T) {
+	base := BaseBonusForA(100, DefaultBonusB0, DefaultBonusL)
+	fixed := 0.7 * 12
+	all := base + fixed
 	params := &MyBonusFormulaParams{
-		A:          strPtr("100"),
-		Count:      strPtr("12"),
-		AllBonus:   strPtr("6.5"),
-		CallBonus:  strPtr("1.3"),
-		FinalBs:    strPtr("8.0"),
-		TzeroBonus: strPtr("4"),
-		NzeroBonus: strPtr("7"),
-		BzeroBonus: strPtr("50"),
-		Lbonus:     strPtr("300"),
+		A:               strPtr("100"),
+		Count:           strPtr("12"),
+		AllBonus:        strPtr("18.6403"),
+		CallBonus:       strPtr("2.048"),
+		UserClassBs:     strPtr("1.024"),
+		FinalBs:         strPtr("21.7123"),
+		PerseedingBonus: strPtr("0.7"),
+		MaxseedingBonus: strPtr("14"),
+		TzeroBonus:      strPtr("4"),
+		NzeroBonus:      strPtr("7"),
+		BzeroBonus:      strPtr("50"),
+		Lbonus:          strPtr("300"),
 	}
+	// allBonus 里的固定做种数奖励不应计入 arctan 基础奖励。
+	params.AllBonus = strPtr(formatFloat(all))
+	roundedAll, _ := strconv.ParseFloat(formatFloat(all), 64)
+	roundedBase := roundedAll - fixed
 	b := ParseBonusBaseline(params)
 	if b == nil {
 		t.Fatal("baseline is nil")
 	}
-	if b.A != 100 || b.SeedingCount != 12 || b.BaseBonus != 6.5 || b.OfficialBonus != 1.3 {
+	if math.Abs(b.A-100) > 1e-6 || b.SeedingCount != 12 || !almostEqual(b.FixedSeedingBonus, fixed) {
 		t.Fatalf("unexpected baseline: %+v", b)
 	}
-	if !almostEqual(b.OtherBonus, 0.2) || b.FinalBonus != 8 {
-		t.Fatalf("other/final: %+v", b)
+	if !almostEqual(b.BaseBonus, roundedBase) || !almostEqual(b.AllBonus, roundedAll) {
+		t.Fatalf("base/all split: %+v", b)
+	}
+	if !almostEqual(b.OfficialBonus, 2.048) || !almostEqual(b.OtherBonus, 1.024) || !almostEqual(b.FinalBonus, 21.7123) {
+		t.Fatalf("official/other/final: %+v", b)
 	}
 	if b.T0 != 4 || b.N0 != 7 || b.B0 != 50 || b.L != 300 {
 		t.Fatalf("constants: %+v", b)
+	}
+
+	// 老版本 allBonus 不含固定做种数奖励：不应误减。
+	noFixed := ParseBonusBaseline(&MyBonusFormulaParams{
+		A:               strPtr("100"),
+		Count:           strPtr("12"),
+		AllBonus:        strPtr(formatFloat(base)),
+		PerseedingBonus: strPtr("0.7"),
+		MaxseedingBonus: strPtr("14"),
+	})
+	if noFixed == nil || !almostEqual(noFixed.BaseBonus, base) {
+		t.Fatalf("allBonus without fixed: %+v", noFixed)
 	}
 
 	// 老版本只有小写 a，allBonus 需要由 A 反算。
@@ -88,11 +119,63 @@ func TestParseBonusBaseline(t *testing.T) {
 		t.Fatalf("inverse A=%v base=%v", inverse.A, BaseBonusForA(inverse.A, DefaultBonusB0, DefaultBonusL))
 	}
 
+	// 若接口返回的 a 未按 50 个截断，应以 allBonus 拆出的基础奖励为准。
+	fixedMax := 0.7 * 14
+	uncapped := ParseBonusBaseline(&MyBonusFormulaParams{
+		A:               strPtr("50000"),
+		Count:           strPtr("50"),
+		AllBonus:        strPtr(formatFloat(base + fixedMax)),
+		PerseedingBonus: strPtr("0.7"),
+		MaxseedingBonus: strPtr("14"),
+	})
+	if uncapped == nil {
+		t.Fatal("uncapped baseline is nil")
+	}
+	if math.Abs(uncapped.A-100) > 1 {
+		t.Fatalf("uncapped A = %v, want ≈100", uncapped.A)
+	}
+	if math.Abs(uncapped.BaseBonus-base) > 1e-6 {
+		t.Fatalf("uncapped base = %v, want ≈%v", uncapped.BaseBonus, base)
+	}
+
 	if ParseBonusBaseline(nil) != nil {
 		t.Fatal("nil params should return nil")
 	}
 	if ParseBonusBaseline(&MyBonusFormulaParams{}) != nil {
 		t.Fatal("empty params should return nil")
+	}
+}
+
+func formatFloat(v float64) string {
+	return strconv.FormatFloat(v, 'f', 6, 64)
+}
+
+func TestParseBonusBaselineWithoutCount(t *testing.T) {
+	base := BaseBonusForA(100, DefaultBonusB0, DefaultBonusL)
+	all := base + 0.7*14
+	b := ParseBonusBaseline(&MyBonusFormulaParams{
+		A:               strPtr("100"),
+		AllBonus:        strPtr(formatFloat(all)),
+		PerseedingBonus: strPtr("0.7"),
+		MaxseedingBonus: strPtr("14"),
+	})
+	if b == nil {
+		t.Fatal("baseline is nil")
+	}
+	if b.SeedingCount != -1 || !b.FixedIncluded {
+		t.Fatalf("missing count should defer split: %+v", b)
+	}
+
+	// 补齐做种数后应重新扣掉固定奖励，并校正 A。
+	b.SetSeedingCount(20)
+	if !almostEqual(b.FixedSeedingBonus, 9.8) {
+		t.Fatalf("fixed = %v, want 9.8", b.FixedSeedingBonus)
+	}
+	if math.Abs(b.BaseBonus-base) > 1e-6 {
+		t.Fatalf("base = %v, want %v", b.BaseBonus, base)
+	}
+	if math.Abs(b.A-100) > 1e-3 {
+		t.Fatalf("A = %v, want 100", b.A)
 	}
 }
 
@@ -142,7 +225,8 @@ func TestEstimateDeltaNonOfficial(t *testing.T) {
 		BaseBonus: base, FinalBonus: base,
 		T0: DefaultBonusT0, N0: DefaultBonusN0, B0: DefaultBonusB0, L: DefaultBonusL,
 	}
-	scarcity := 1 + math.Sqrt2
+	// 搜索结果做种人数为 1，加入后变成 2。
+	scarcity := 1 + math.Sqrt2*math.Pow(10, -1/(DefaultBonusN0-1))
 	wA := 0.9 * sizeGB * scarcity
 	want := BaseBonusForA(a+wA, DefaultBonusB0, DefaultBonusL) - base
 
@@ -175,12 +259,15 @@ func TestEstimateDeltaOfficial(t *testing.T) {
 		FinalBonus: base + official + other,
 		T0:         DefaultBonusT0, N0: DefaultBonusN0, B0: DefaultBonusB0, L: DefaultBonusL,
 	}
-	scarcity := 1 + math.Sqrt2
+	// 搜索结果做种人数为 1，加入后变成 2。
+	scarcity := 1 + math.Sqrt2*math.Pow(10, -1/(DefaultBonusN0-1))
 	wA := 0.9 * sizeGB * scarcity
 	wP := 0.9 * scarcity * math.Pow(sizeGB, 1.5)
-	deltaBase := BaseBonusForA(a+wA, DefaultBonusB0, DefaultBonusL) - base
+	baseNew := BaseBonusForA(a+wA, DefaultBonusB0, DefaultBonusL)
+	deltaBase := baseNew - base
 	currentP := 100 * official / base
-	deltaOfficial := base * (math.Sqrt(currentP*currentP+wP) - currentP) / 100
+	newP := math.Sqrt(currentP*currentP + wP)
+	deltaOfficial := (baseNew*newP - base*currentP) / 100
 	want := deltaBase*1.5 + deltaOfficial
 
 	got := b.EstimateDelta(int64(sizeGB*1024*1024*1024), 1, &created, true, now)
@@ -191,8 +278,20 @@ func TestEstimateDeltaOfficial(t *testing.T) {
 	// 超过 50 个做种时，官方加成仍继续增长。
 	b.SeedingCount = BonusSeedLimit
 	got = b.EstimateDelta(int64(sizeGB*1024*1024*1024), 1, &created, true, now)
-	if math.Abs(got-deltaOfficial) > 1e-9 {
-		t.Fatalf("official delta at 50 seeds = %v, want %v", got, deltaOfficial)
+	officialAtCap := base * (newP - currentP) / 100
+	if math.Abs(got-officialAtCap) > 1e-9 {
+		t.Fatalf("official delta at 50 seeds = %v, want %v", got, officialAtCap)
+	}
+
+	// 当前没有任何做种（BaseBonus=0）时，新增官方种子仍应计入基础与官方加成。
+	zero := &BonusBaseline{
+		T0: DefaultBonusT0, N0: DefaultBonusN0, B0: DefaultBonusB0, L: DefaultBonusL,
+	}
+	gotZero := zero.EstimateDelta(int64(sizeGB*1024*1024*1024), 1, &created, true, now)
+	zeroBaseNew := BaseBonusForA(wA, DefaultBonusB0, DefaultBonusL)
+	wantZero := zeroBaseNew + zeroBaseNew*math.Sqrt(wP)/100
+	if math.Abs(gotZero-wantZero) > 1e-9 {
+		t.Fatalf("official delta from zero = %v, want %v", gotZero, wantZero)
 	}
 }
 
@@ -212,11 +311,25 @@ func TestEstimateTorrentDelta(t *testing.T) {
 		CreatedDate: &created,
 		Status:      &SearchTorrentStatus{Seeders: "1"},
 	}
-	got := b.EstimateTorrentDelta(item, now)
+	got := b.EstimateTorrentDelta(item, item.IsOfficial(), now)
 	if got <= 0 {
 		t.Fatalf("delta = %v, want > 0", got)
 	}
 	if item.IsOfficial() != true {
 		t.Fatal("item should be official")
+	}
+
+	// API 的 team 字段是 ID；9/43/44 应直接识别为官方。
+	item.Team = strPtr("9")
+	if !item.IsOfficial() {
+		t.Fatal("team ID 9 should be official")
+	}
+	// 非官方数字 ID 不应再回退到种子名，避免误判官方加成。
+	item.Team = strPtr("30")
+	if item.IsOfficial() {
+		t.Fatal("non-official numeric team ID should override torrent name")
+	}
+	if !IsOfficialTeamName("MTeam") || IsOfficialTeamName("FRDS") {
+		t.Fatal("IsOfficialTeamName mismatch")
 	}
 }

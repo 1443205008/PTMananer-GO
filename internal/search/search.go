@@ -46,6 +46,8 @@ type SearchItem struct {
 	IsOfficial      bool    `json:"isOfficial"`
 	// BonusDelta 预计开始做种后每小时新增的魔力值；无法获取 mybonus 基线时为 null。
 	BonusDelta *float64 `json:"bonusDelta"`
+	// BonusCapped 当前做种数已达到基础魔力 50 个上限。
+	BonusCapped bool `json:"bonusCapped"`
 }
 
 type SearchResponse struct {
@@ -137,14 +139,21 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 	if len(rawItems) > 0 {
 		baseline = s.loadBonusBaseline(ctx, accountID, provider)
 	}
+	capped := baseline != nil && baseline.SeedingCount >= mteam.BonusSeedLimit
 	now := time.Now()
 
 	items := make([]SearchItem, 0, len(rawItems))
+	officialCount := 0
 	for _, t := range rawItems {
+		// team 是制作组 ID（9/43/44 为官方），ID 无法识别时才回退到种子名后缀。
+		isOfficial := t.IsOfficial()
+		if isOfficial {
+			officialCount++
+		}
 		item := SearchItem{
 			ID: t.ID, Name: t.Name, SmallDescr: t.SmallDescr, Size: orStr(t.Size, "0"),
 			Category: t.Category, CreatedDate: t.CreatedDate, Imdb: t.Imdb,
-			IsOfficial: t.IsOfficial(),
+			IsOfficial: isOfficial, BonusCapped: capped,
 		}
 		if t.Status != nil {
 			item.Seeders = atoi(t.Status.Seeders)
@@ -155,10 +164,14 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 		}
 		item.IsSeeding = seeding[t.ID]
 		if baseline != nil {
-			delta := baseline.EstimateTorrentDelta(&t, now)
+			delta := baseline.EstimateTorrentDelta(&t, isOfficial, now)
 			item.BonusDelta = &delta
 		}
 		items = append(items, item)
+	}
+	if baseline != nil && len(items) > 0 {
+		log.Printf("[search] 时魔估算: 本页 %d 个种子，官方 %d 个，已达 50 上限=%v",
+			len(items), officialCount, capped)
 	}
 
 	total := atoi(result.Total.String())
@@ -172,7 +185,8 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 	}, nil
 }
 
-const bonusBaselineCachePrefix = "ptmanager:cache:bonusbaseline:"
+// v2：基线结构新增 AllBonus / FixedSeedingBonus，旧缓存需失效。
+const bonusBaselineCachePrefix = "ptmanager:cache:bonusbaseline:v2:"
 const bonusBaselineCacheTTL = time.Minute
 
 // loadBonusBaseline 获取当前账户的时魔公式基线，并在 Redis 中短暂缓存。
@@ -202,9 +216,12 @@ func (s *Service) loadBonusBaseline(ctx context.Context, accountID string, provi
 		var count int
 		if err := s.pool.QueryRowContext(ctx,
 			`SELECT COUNT(*) FROM TrackerTorrent WHERE accountId=? AND status='SEEDING'`, accountID).Scan(&count); err == nil {
-			baseline.SeedingCount = count
+			baseline.SetSeedingCount(count)
 		}
 	}
+	log.Printf("[search] 时魔基线: A=%.2f count=%d all=%.3f fixed=%.3f base=%.3f official=%.3f other=%.3f final=%.3f",
+		baseline.A, baseline.SeedingCount, baseline.AllBonus, baseline.FixedSeedingBonus,
+		baseline.BaseBonus, baseline.OfficialBonus, baseline.OtherBonus, baseline.FinalBonus)
 
 	if s.rdb != nil {
 		if raw, err := jsonMarshal(baseline); err == nil {

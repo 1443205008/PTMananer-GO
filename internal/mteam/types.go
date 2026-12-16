@@ -145,6 +145,10 @@ type MyBonusFormulaParams struct {
 	Count  *string `json:"count"`
 	CaGb   *string `json:"caGb"`
 
+	// 基本奖励中的固定做种数奖励：perseedingBonus * min(做种数, maxseedingBonus)。
+	PerseedingBonus *string `json:"perseedingBonus"`
+	MaxseedingBonus *string `json:"maxseedingBonus"`
+
 	TzeroBonus *string `json:"tzeroBonus"`
 	NzeroBonus *string `json:"nzeroBonus"`
 	BzeroBonus *string `json:"bzeroBonus"`

@@ -323,7 +323,7 @@ func (p *Provider) GetBonusBaseline(accountID string) (*BonusBaseline, error) {
 	// 老版本 mybonus 不返回做种数，用种子列表 total 补齐 50 个上限判断。
 	if baseline.SeedingCount < 0 {
 		if count, err := p.fetchTorrentCount(apiKey, uid, "SEEDING"); err == nil {
-			baseline.SeedingCount = count
+			baseline.SetSeedingCount(count)
 		}
 	}
 	return baseline, nil

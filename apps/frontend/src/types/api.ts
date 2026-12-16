@@ -216,6 +216,8 @@ export interface TorrentSearchItem {
   isOfficial: boolean;
   /** 预计新增该种子后每小时的魔力增量；无法获取 mybonus 基线时为 null */
   bonusDelta?: number | null;
+  /** 当前做种数已达到基础魔力 50 个上限 */
+  bonusCapped?: boolean;
 }
 
 export interface TorrentSearchResponse {

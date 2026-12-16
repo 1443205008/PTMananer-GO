@@ -20,30 +20,84 @@ const (
 )
 
 var (
-	// 官方制作组：MTeam / MPad / TnP / BMDru / MWEB。
-	officialTeamPattern = regexp.MustCompile(`(?i)^(mteam|mpad|tnp|bmdru|mweb)`)
-	// 名称回退规则与 PT-depiler 保持一致。
-	officialNamePattern = regexp.MustCompile(`(?i)-(.*mteam|mpad|tnp|bmdru|mweb)`)
+	// 官方制作组 ID：9=MTeam、43=TPTV、44=MWeb。
+	// 搜索结果的 team 字段是制作组 ID，必须先按 ID 判断。
+	officialTeamIDs = map[string]struct{}{
+		"9":  {},
+		"43": {},
+		"44": {},
+	}
+	// 制作组名称回退：仅在 team 字段直接返回名称时使用。
+	officialTeamNamePattern = regexp.MustCompile(`(?i)^(mteam|m-team|mteamtv|mpad|tnp|bmdru|mweb|tptv)$`)
+	// 种子名回退规则与 PT-depiler 保持一致，并补充 TPTV。
+	officialNamePattern = regexp.MustCompile(`(?i)-(.*mteam|mpad|tnp|bmdru|mweb|tptv)`)
 )
 
+// IsOfficialTeamID 判断制作组 ID 是否属于 M-Team 官方制作组。
+func IsOfficialTeamID(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false
+	}
+	_, ok := officialTeamIDs[strconv.FormatInt(n, 10)]
+	return ok
+}
+
+// IsOfficialTeamName 判断制作组名称是否属于 M-Team 官方制作组。
+func IsOfficialTeamName(name string) bool {
+	return officialTeamNamePattern.MatchString(strings.TrimSpace(name))
+}
+
+// IsOfficialTeamValue 同时兼容制作组 ID（"9"）与名称（"MTeam"）。
+func IsOfficialTeamValue(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	if _, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return IsOfficialTeamID(value)
+	}
+	return IsOfficialTeamName(value)
+}
+
+// IsOfficialTorrentName 按种子名中的制作组后缀判断是否为官方种子。
+// 仅在 team 字段缺失时作为回退。
+func IsOfficialTorrentName(name string) bool {
+	return officialNamePattern.MatchString(name)
+}
+
 // IsOfficial 判断搜索结果是否为 M-Team 官方种子。
-// team 字段存在时以它为准；缺失时回退到种子名中的制作组后缀。
+// team 字段存在时以它为准（ID 或名称）；缺失时才回退到种子名后缀。
 func (t *SearchTorrentItem) IsOfficial() bool {
 	if t == nil {
 		return false
 	}
 	if t.Team != nil {
 		if team := strings.TrimSpace(*t.Team); team != "" {
-			return officialTeamPattern.MatchString(team)
+			return IsOfficialTeamValue(team)
 		}
 	}
-	return officialNamePattern.MatchString(t.Name)
+	return IsOfficialTorrentName(t.Name)
 }
 
 // BonusBaseline 是当前账户的时魔计算基线，来自 /api/tracker/mybonus。
 type BonusBaseline struct {
-	A             float64 `json:"a"`
-	SeedingCount  int     `json:"seedingCount"`
+	A            float64 `json:"a"`
+	SeedingCount int     `json:"seedingCount"`
+	// AllBonus 是 mybonus 的「基本獎勵」，当前版本包含固定做种数奖励。
+	AllBonus float64 `json:"allBonus"`
+	// FixedSeedingBonus 是基本奖励中按做种数发放的固定部分。
+	FixedSeedingBonus float64 `json:"fixedSeedingBonus"`
+	// FixedBonusPerSeed / MaxFixedSeeds 对应 perseedingBonus / maxseedingBonus。
+	FixedBonusPerSeed float64 `json:"fixedBonusPerSeed"`
+	MaxFixedSeeds     float64 `json:"maxFixedSeeds"`
+	// FixedIncluded 表示 AllBonus 是否包含固定做种数奖励。
+	FixedIncluded bool `json:"fixedIncluded"`
+	// BaseBonus 是基础公式 B0·(2/π)·arctan(A/L) 的部分，不含固定做种数奖励。
 	BaseBonus     float64 `json:"baseBonus"`
 	OfficialBonus float64 `json:"officialBonus"`
 	OtherBonus    float64 `json:"otherBonus"`
@@ -56,6 +110,10 @@ type BonusBaseline struct {
 
 // ParseBonusBaseline 把 mybonus 的 formulaParams 转成可复用的基线。
 // 缺少 A 且缺少 allBonus 时返回 nil（无法可靠估算）。
+//
+// M-Team 的 allBonus 同时包含固定做种数奖励（perseedingBonus × 做种数）
+// 和 arctan 基础奖励；官方加成百分比是相对 arctan 部分计算的，
+// 等级/2FA/做种等比例加成则相对 allBonus，因此需要拆分出 BaseBonus。
 func ParseBonusBaseline(p *MyBonusFormulaParams) *BonusBaseline {
 	if p == nil {
 		return nil
@@ -78,27 +136,86 @@ func ParseBonusBaseline(p *MyBonusFormulaParams) *BonusBaseline {
 		l = DefaultBonusL
 	}
 
+	count := -1 // 未知：先按未达 50 个上限处理，后续可用 SetSeedingCount 补齐
+	if c, ok := optFloat(p.Count); ok && c >= 0 {
+		count = int(c)
+	}
+
+	per, hasPer := optFloat(p.PerseedingBonus)
+	maxSeeds, hasMax := optFloat(p.MaxseedingBonus)
+	hasFixedParams := hasPer && per > 0 && hasMax && maxSeeds > 0
+
+	fixed := 0.0
+	fixedKnown := false
+	if hasFixedParams && count >= 0 {
+		n := count
+		if float64(n) > maxSeeds {
+			n = int(maxSeeds)
+		}
+		fixed = per * float64(n)
+		fixedKnown = true
+	}
+
+	allBonus, hasAll := optFloat(p.AllBonus)
 	a, hasA := optFloat(p.A)
 	if !hasA {
 		a, hasA = optFloat(p.ALower)
 	}
-	base, hasBase := optFloat(p.AllBonus)
-	if !hasA && hasBase {
-		a = inverseBaseBonus(base, b0, l)
-		hasA = true
-	}
-	if !hasBase && hasA {
-		base = BaseBonusForA(a, b0, l)
-		hasBase = true
-	}
-	if !hasA || !hasBase {
-		return nil
-	}
 	if a < 0 {
 		a = 0
 	}
+
+	fan := 0.0
+	if hasA {
+		fan = BaseBonusForA(a, b0, l)
+	}
+
+	// base 是当前实际生效的 arctan 部分。
+	// 当前版本 allBonus = base + 固定做种奖励；老版本可能只返回 base。
+	base := 0.0
+	fixedIncluded := false
+	switch {
+	case hasAll && hasA && closeBonus(fan, allBonus):
+		// allBonus 就是 arctan 部分（旧格式），不应再扣固定奖励。
+		base = fan
+		fixed = 0
+		fixedKnown = false
+	case hasAll:
+		base = allBonus
+		if hasFixedParams {
+			if fixedKnown {
+				if candidate := allBonus - fixed; candidate >= 0 {
+					base = candidate
+					fixedIncluded = true
+				} else {
+					// allBonus 小于固定奖励，说明并非当前格式，回退到整体作为基础。
+					fixed = 0
+					fixedKnown = false
+				}
+			} else {
+				// 缺少 count 时先按「含固定奖励」处理，SetSeedingCount 会重新拆分。
+				fixedIncluded = true
+			}
+		}
+	case hasA:
+		base = fan
+	default:
+		return nil
+	}
 	if base < 0 {
 		base = 0
+	}
+	if !hasAll {
+		allBonus = base + fixed
+		if fixedKnown {
+			fixedIncluded = true
+		}
+	}
+
+	if !hasA || !closeBonus(fan, base) {
+		// A 缺失、未按 50 个截断，或与基本奖励不一致：由当前实际基础奖励反推，
+		// 保证边际估算与账户当前时魔一致。
+		a = inverseBaseBonus(base, b0, l)
 	}
 
 	other := 0.0
@@ -112,7 +229,7 @@ func ParseBonusBaseline(p *MyBonusFormulaParams) *BonusBaseline {
 	final, hasFinal := optFloat(p.FinalBs)
 	if !hasOfficial && hasFinal {
 		// 老版本可能没有 callBonus，用总额减去已知加成反推。
-		if inferred := final - base - other; inferred > 0 {
+		if inferred := final - allBonus - other; inferred > 0 {
 			official = inferred
 			hasOfficial = true
 		}
@@ -121,27 +238,57 @@ func ParseBonusBaseline(p *MyBonusFormulaParams) *BonusBaseline {
 		official = 0
 	}
 	if !hasFinal || final <= 0 {
-		final = base + official + other
+		final = allBonus + official + other
 	}
-	if other == 0 && final > base+official {
+	if other == 0 && final > allBonus+official {
 		// final 中存在未单独返回的加成（等级/2FA/做种等）。
-		other = final - base - official
-	}
-
-	count := -1 // 未知：按未达 50 个上限处理
-	if c, ok := optFloat(p.Count); ok {
-		count = int(c)
+		other = final - allBonus - official
 	}
 
 	return &BonusBaseline{
 		A: a, SeedingCount: count,
+		AllBonus: allBonus, FixedSeedingBonus: fixed,
+		FixedBonusPerSeed: per, MaxFixedSeeds: maxSeeds, FixedIncluded: fixedIncluded,
 		BaseBonus: base, OfficialBonus: official, OtherBonus: other, FinalBonus: final,
 		T0: t0, N0: n0, B0: b0, L: l,
 	}
 }
 
+// SetSeedingCount 在 mybonus 未返回 count 时补齐做种数，并重新拆分固定奖励。
+func (b *BonusBaseline) SetSeedingCount(count int) {
+	if b == nil || count < 0 {
+		return
+	}
+	b.SeedingCount = count
+	if !b.FixedIncluded || b.FixedBonusPerSeed <= 0 || b.MaxFixedSeeds <= 0 {
+		return
+	}
+	n := count
+	if float64(n) > b.MaxFixedSeeds {
+		n = int(b.MaxFixedSeeds)
+	}
+	fixed := b.FixedBonusPerSeed * float64(n)
+	if fixed < 0 {
+		fixed = 0
+	}
+	b.FixedSeedingBonus = fixed
+	base := b.AllBonus - fixed
+	if base < 0 {
+		base = 0
+	}
+	b.BaseBonus = base
+	b.A = inverseBaseBonus(base, b.B0, b.L)
+}
+
+// closeBonus 判断两个魔力值是否足够接近（允许接口四舍五入误差）。
+func closeBonus(x, y float64) bool {
+	diff := math.Abs(x - y)
+	return diff <= 0.05 || diff <= 0.02*math.Max(math.Abs(x), math.Abs(y))
+}
+
 // EstimateTorrentDelta 估算新增一个搜索结果后每小时做种魔力的增量。
-func (b *BonusBaseline) EstimateTorrentDelta(item *SearchTorrentItem, now time.Time) float64 {
+// official 由调用方结合制作组 ID/名称解析后传入。
+func (b *BonusBaseline) EstimateTorrentDelta(item *SearchTorrentItem, official bool, now time.Time) float64 {
 	if b == nil || item == nil {
 		return 0
 	}
@@ -149,7 +296,7 @@ func (b *BonusBaseline) EstimateTorrentDelta(item *SearchTorrentItem, now time.T
 	if item.Status != nil {
 		seeders = toInt(item.Status.Seeders)
 	}
-	return b.EstimateDelta(toBigInt(item.Size), seeders, parseMTeamDate(item.CreatedDate), item.IsOfficial(), now)
+	return b.EstimateDelta(toBigInt(item.Size), seeders, parseMTeamDate(item.CreatedDate), official, now)
 }
 
 // EstimateDelta 估算新增一个种子后的边际时魔增量。
@@ -164,6 +311,15 @@ func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *t
 		return 0
 	}
 
+	t0 := b.T0
+	if t0 <= 0 {
+		t0 = DefaultBonusT0
+	}
+	n0 := b.N0
+	if n0 <= 0 {
+		n0 = DefaultBonusN0
+	}
+
 	weeks := 0.0
 	if createdAt != nil {
 		weeks = now.Sub(*createdAt).Hours() / (24 * 7)
@@ -171,45 +327,67 @@ func (b *BonusBaseline) EstimateDelta(sizeBytes int64, seeders int, createdAt *t
 			weeks = 0
 		}
 	}
-	timeFactor := 1 - math.Pow(10, -weeks/b.T0)
+	timeFactor := 1 - math.Pow(10, -weeks/t0)
 	if timeFactor < 0 {
 		timeFactor = 0
 	} else if timeFactor > 1 {
 		timeFactor = 1
 	}
 
+	// 搜索结果里的 seeders 不含即将加入的你；做种人数加 1 后再计算稀缺因子。
 	if seeders < 1 {
-		seeders = 1 // 断种按 1 人计
+		seeders = 1
+	} else {
+		seeders++
 	}
-	scarcity := 1 + math.Sqrt2*math.Pow(10, -float64(seeders-1)/(b.N0-1))
+	scarcity := 1 + math.Sqrt2*math.Pow(10, -float64(seeders-1)/(n0-1))
 
 	wA := timeFactor * sizeGB * scarcity
-	deltaBase := 0.0
-	if b.SeedingCount < BonusSeedLimit {
-		deltaBase = b.baseBonusForA(b.A+wA) - b.baseBonusForA(b.A)
+	baseOld := b.BaseBonus
+	baseNew := baseOld
+	if b.SeedingCount < 0 || b.SeedingCount < BonusSeedLimit {
+		baseNew = b.baseBonusForA(b.A + wA)
+		if baseNew < baseOld {
+			baseNew = baseOld
+		}
 	}
 
-	deltaOfficial := 0.0
-	if official && b.BaseBonus > 0 {
-		p := 100 * b.OfficialBonus / b.BaseBonus
-		if p < 0 {
-			p = 0
+	// 固定做种数奖励：每多一个种子 +perseedingBonus，最多计 maxseedingBonus 个。
+	fixedDelta := 0.0
+	if b.FixedIncluded && b.SeedingCount >= 0 && float64(b.SeedingCount) < b.MaxFixedSeeds {
+		fixedDelta = b.FixedBonusPerSeed
+	}
+
+	// 等级 / 2FA / 持续做种等比例加成以「基本獎勵」（含固定做种奖励）为基数。
+	allOld := b.AllBonus
+	if allOld <= 0 {
+		allOld = baseOld + b.FixedSeedingBonus
+	}
+	modifier := 0.0
+	if allOld > 0 && b.OtherBonus > 0 {
+		modifier = b.OtherBonus / allOld
+	}
+
+	deltaBase := baseNew - baseOld
+	if deltaBase < 0 {
+		deltaBase = 0
+	}
+	delta := (deltaBase + fixedDelta) * (1 + modifier)
+
+	// 官方种子加成：B 的乘算因子 (1+P/100)，P 对全部官方种子求和。
+	// 当前没有做种（BaseBonus=0）时 P 从 0 开始，同样要计入新增的官方种子。
+	if official {
+		pOld := 0.0
+		if baseOld > 0 && b.OfficialBonus > 0 {
+			pOld = 100 * b.OfficialBonus / baseOld
 		}
 		wP := timeFactor * scarcity * math.Pow(sizeGB, 1.5)
 		if wP > 0 {
-			newP := math.Sqrt(p*p + wP)
-			deltaOfficial = b.BaseBonus * (newP - p) / 100
+			pNew := math.Sqrt(pOld*pOld + wP)
+			delta += (baseNew*pNew - baseOld*pOld) / 100
 		}
 	}
 
-	// 等级 / 2FA / 持续做种等加成按基础魔力比例叠加；
-	// 官方种子加成在公式中直接加在基础魔力之上，不参与这些比例加成。
-	modifier := 1.0
-	if b.BaseBonus > 0 && b.OtherBonus > 0 {
-		modifier += b.OtherBonus / b.BaseBonus
-	}
-
-	delta := deltaBase*modifier + deltaOfficial
 	if delta < 0 || math.IsNaN(delta) || math.IsInf(delta, 0) {
 		return 0
 	}
