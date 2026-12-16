@@ -3,7 +3,7 @@
 import { useEffect, useState, useRef } from 'react';
 import { Search, Download, Users, Upload, Loader2, AlertTriangle, Zap, ArrowUpDown, ArrowUp, ArrowDown, Sprout, ChevronDown, Check, ListFilter } from 'lucide-react';
 import { useSearchTorrents, useGenDlToken, useTeamList } from '@/hooks/use-search';
-import { useStartFakeSeed, useFakeSeedJobs } from '@/hooks/use-fake-seed';
+import { useStartFakeSeed, useRunningFakeSeedIds } from '@/hooks/use-fake-seed';
 import { useAccounts } from '@/hooks/use-accounts';
 import { useSettings } from '@/hooks/use-settings';
 import { useLocalStorage } from '@/hooks/use-local-storage';
@@ -77,12 +77,8 @@ export default function SearchPage() {
   const defaultAccountId = accounts?.find(
     (account) => account.isEnabled && account.status === 'ACTIVE',
   )?.id ?? '';
-  const { data: fakeSeedJobs } = useFakeSeedJobs(defaultAccountId || undefined);
-  const fakeSeedingIds = new Set(
-    (fakeSeedJobs ?? [])
-      .filter((j) => j.status === 'RUNNING')
-      .map((j) => j.torrentId),
-  );
+  const { data: fakeSeedRunningIds } = useRunningFakeSeedIds(defaultAccountId || undefined);
+  const fakeSeedingIds = new Set(fakeSeedRunningIds ?? []);
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault();

@@ -2,16 +2,25 @@
 
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  listFakeSeedJobs, startFakeSeed, stopFakeSeed, removeFakeSeed, batchRemoveFakeSeed,
+  listFakeSeedJobs, listRunningFakeSeedIds, startFakeSeed, stopFakeSeed, removeFakeSeed, batchRemoveFakeSeed,
+  type FetchFakeSeedJobsParams,
 } from '@/lib/api/fake-seed';
 
 const KEY = ['fake-seed'];
 
-export function useFakeSeedJobs(accountId?: string) {
+export function useFakeSeedJobs(params: FetchFakeSeedJobsParams = {}) {
   return useQuery({
-    queryKey: [...KEY, accountId],
-    queryFn: () => listFakeSeedJobs(accountId),
+    queryKey: [...KEY, params],
+    queryFn: () => listFakeSeedJobs(params),
     refetchInterval: 15_000, // 每15秒刷新一次状态
+  });
+}
+
+export function useRunningFakeSeedIds(accountId?: string) {
+  return useQuery({
+    queryKey: [...KEY, 'running-ids', accountId],
+    queryFn: () => listRunningFakeSeedIds(accountId),
+    refetchInterval: 15_000,
   });
 }
 

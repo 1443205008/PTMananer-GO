@@ -195,6 +195,18 @@ export interface FakeSeedJob {
   createdAt: string;
 }
 
+export interface FakeSeedJobListResponse {
+  data: FakeSeedJob[];
+  /** 当前筛选条件下的任务总数 */
+  total: number;
+  page: number;
+  limit: number;
+  /** 当前账号范围内不区分状态的任务总数 */
+  totalCount: number;
+  /** 当前账号范围内运行中的任务数 */
+  runningCount: number;
+}
+
 // ─── 站内搜索 ─────────────────────────────────────────────────────────────────
 export interface TorrentSearchItem {
   id: string;

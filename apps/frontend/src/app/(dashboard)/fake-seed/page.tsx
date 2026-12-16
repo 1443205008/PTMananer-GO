@@ -26,35 +26,41 @@ export default function FakeSeedPage() {
   const [accountId, setAccountId] = useState('');
   const [status, setStatus] = useState<FakeSeedStatus | ''>('');
   const [page, setPage] = useState(1);
-  const { data: jobs, isLoading, refetch, isFetching } = useFakeSeedJobs(accountId || undefined);
-  const { data: accounts } = useAccounts();
   const { data: settings } = useSettings();
+  const pageSize = settings?.defaultPageSize ?? 20;
+  const { data: result, isLoading, refetch, isFetching } = useFakeSeedJobs({
+    accountId: accountId || undefined,
+    status: status || undefined,
+    page,
+    limit: pageSize,
+  });
+  const { data: accounts } = useAccounts();
 
   const batchRemove = useBatchRemoveFakeSeed();
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
-  const pageSize = settings?.defaultPageSize ?? 20;
-  const filteredJobs = (jobs ?? []).filter((j) => !status || j.status === status);
-  const totalPages = Math.max(1, Math.ceil(filteredJobs.length / pageSize));
+  const jobs = result?.data ?? [];
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / result.limit)) : 1;
   const currentPage = Math.min(page, totalPages);
-  const pagedJobs = filteredJobs.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const running = result?.runningCount ?? 0;
+  const totalCount = result?.totalCount ?? 0;
+  const filteredTotal = result?.total ?? 0;
 
-  // 数据刷新 / 切换账号或状态后，剔除已不存在或不在当前筛选中的选中项
+  // 数据刷新或删除后，剔除当前页已不存在的选中项
   useEffect(() => {
-    if (!jobs) return;
-    const ids = new Set(jobs.filter((j) => !status || j.status === status).map((j) => j.id));
+    if (!result) return;
+    const ids = new Set(result.data.map((j) => j.id));
     setSelected((prev) => {
       const next = new Set([...prev].filter((id) => ids.has(id)));
       return next.size === prev.size ? prev : next;
     });
-  }, [jobs, status]);
+  }, [result]);
 
   useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
+    if (result && page > totalPages) setPage(totalPages);
+  }, [result, page, totalPages]);
 
-  const running = jobs?.filter((j) => j.status === 'RUNNING').length ?? 0;
-  const allSelected = pagedJobs.length > 0 && pagedJobs.every((j) => selected.has(j.id));
+  const allSelected = jobs.length > 0 && jobs.every((j) => selected.has(j.id));
 
   const toggle = (id: string) =>
     setSelected((prev) => {
@@ -66,9 +72,9 @@ export default function FakeSeedPage() {
     setSelected((prev) => {
       const next = new Set(prev);
       if (allSelected) {
-        pagedJobs.forEach((j) => next.delete(j.id));
+        jobs.forEach((j) => next.delete(j.id));
       } else {
-        pagedJobs.forEach((j) => next.add(j.id));
+        jobs.forEach((j) => next.add(j.id));
       }
       return next;
     });
@@ -86,8 +92,8 @@ export default function FakeSeedPage() {
         <div className="min-w-0">
           <h2 className="text-lg font-semibold text-fg">保种管理</h2>
           <p className="mt-0.5 text-sm text-fg-subtle">
-            {running} 个运行中 · 共 {jobs?.length ?? 0} 个任务
-            {status ? ` · 当前筛选 ${filteredJobs.length} 个` : ''}
+            {running} 个运行中 · 共 {totalCount} 个任务
+            {status ? ` · 当前筛选 ${filteredTotal} 个` : ''}
           </p>
         </div>
         <div className="flex items-center gap-2 sm:shrink-0">
@@ -119,7 +125,7 @@ export default function FakeSeedPage() {
           {STATUS_OPTIONS.map((opt) => (
             <button
               key={opt.value}
-              onClick={() => { setStatus(opt.value); setPage(1); }}
+              onClick={() => { setStatus(opt.value); setPage(1); setSelected(new Set()); }}
               className={cn('seg-btn', status === opt.value ? 'seg-btn-active' : 'seg-btn-idle')}
             >
               {opt.label}
@@ -128,7 +134,7 @@ export default function FakeSeedPage() {
         </div>
       </div>
 
-      {filteredJobs.length > 0 && (
+      {jobs.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-sm">
           <label className="flex cursor-pointer items-center gap-2 text-fg-subtle">
             <input type="checkbox" checked={allSelected} onChange={toggleAll}
@@ -154,23 +160,23 @@ export default function FakeSeedPage() {
         </div>
       )}
 
-      {isLoading ? <FakeSeedSkeleton /> : !jobs?.length ? <EmptyState /> : (
-        filteredJobs.length === 0 ? (
+      {isLoading ? <FakeSeedSkeleton /> : !result || result.totalCount === 0 ? <EmptyState /> : (
+        result.total === 0 ? (
           <div className="flex min-h-[240px] flex-col items-center justify-center gap-3 text-center">
             <p className="text-sm text-fg-subtle">没有符合筛选条件的保种任务</p>
-            <button onClick={() => { setStatus(''); setPage(1); }} className="btn-toolbar">
+            <button onClick={() => { setStatus(''); setPage(1); setSelected(new Set()); }} className="btn-toolbar">
               <X className="h-3.5 w-3.5" />清除筛选
             </button>
           </div>
-        ) : (
+        ) : jobs.length === 0 ? <FakeSeedSkeleton /> : (
           <>
             <div className="space-y-2">
-              {pagedJobs.map((job) => <JobRow key={job.id} job={job} checked={selected.has(job.id)} onToggle={() => toggle(job.id)} />)}
+              {jobs.map((job) => <JobRow key={job.id} job={job} checked={selected.has(job.id)} onToggle={() => toggle(job.id)} />)}
             </div>
             {totalPages > 1 && (
               <div className="flex items-center justify-center gap-3">
                 <button
-                  onClick={() => setPage(Math.max(1, currentPage - 1))}
+                  onClick={() => { setSelected(new Set()); setPage(Math.max(1, currentPage - 1)); }}
                   disabled={currentPage <= 1}
                   className="btn-toolbar min-w-[88px]"
                 >
@@ -180,7 +186,7 @@ export default function FakeSeedPage() {
                   {currentPage} / {totalPages}
                 </span>
                 <button
-                  onClick={() => setPage(Math.min(totalPages, currentPage + 1))}
+                  onClick={() => { setSelected(new Set()); setPage(Math.min(totalPages, currentPage + 1)); }}
                   disabled={currentPage >= totalPages}
                   className="btn-toolbar min-w-[88px]"
                 >

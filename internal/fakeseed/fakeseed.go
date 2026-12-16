@@ -64,6 +64,18 @@ type FakeSeedJobResponse struct {
 	CreatedAt    string  `json:"createdAt"`
 }
 
+// ListResponse 保种任务分页列表。
+// Total 是当前筛选条件下的任务数；TotalCount / RunningCount 是当前账号范围内
+// 不区分状态的总数与运行中数量，供页面头部展示。
+type ListResponse struct {
+	Data         []FakeSeedJobResponse `json:"data"`
+	Total        int                   `json:"total"`
+	Page         int                   `json:"page"`
+	Limit        int                   `json:"limit"`
+	TotalCount   int                   `json:"totalCount"`
+	RunningCount int                   `json:"runningCount"`
+}
+
 type jobScan struct {
 	jobRow
 	createdAtT time.Time
@@ -731,37 +743,91 @@ func (s *Service) announceStopped(ids []string) {
 	}
 }
 
-func (s *Service) List(accountID string) ([]FakeSeedJobResponse, error) {
-	q := jobSelect
-	var args []interface{}
-	if accountID != "" {
-		args = append(args, accountID)
-		q += " WHERE f.accountId=?"
+func (s *Service) List(accountID, status string, page, limit int) (ListResponse, error) {
+	if page < 1 {
+		page = 1
 	}
-	q += " ORDER BY f.createdAt DESC"
-	rows, err := s.pool.Query(q, args...)
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+
+	where := " WHERE 1=1"
+	args := []interface{}{}
+	if accountID != "" {
+		where += " AND f.accountId=?"
+		args = append(args, accountID)
+	}
+
+	var totalCount, runningCount int
+	countQ := `SELECT COUNT(*), COALESCE(SUM(f.status='RUNNING'), 0) FROM FakeSeedJob f` + where
+	if err := s.pool.QueryRow(countQ, args...).Scan(&totalCount, &runningCount); err != nil {
+		return ListResponse{}, err
+	}
+
+	listWhere := where
+	listArgs := append([]interface{}{}, args...)
+	if status != "" {
+		listWhere += " AND f.status=?"
+		listArgs = append(listArgs, status)
+	}
+
+	var total int
+	if err := s.pool.QueryRow(`SELECT COUNT(*) FROM FakeSeedJob f`+listWhere, listArgs...).Scan(&total); err != nil {
+		return ListResponse{}, err
+	}
+
+	queryArgs := append(listArgs, limit, (page-1)*limit)
+	q := jobSelect + listWhere + " ORDER BY f.createdAt DESC LIMIT ? OFFSET ?"
+	rows, err := s.pool.Query(q, queryArgs...)
 	if err != nil {
-		return nil, err
+		return ListResponse{}, err
 	}
 	defer rows.Close()
-	var out []FakeSeedJobResponse
+	out := []FakeSeedJobResponse{}
 	for rows.Next() {
 		var r jobRow
 		if err := rows.Scan(&r.id, &r.accountID, &r.torrentID, &r.torrentName, &r.infoHash, &r.trackerURL,
 			&r.totalSize, &r.peerID, &r.peerKey, &r.port, &r.interval, &r.status,
 			&r.lastReportAt, &r.nextReportAt, &r.errorMessage, &r.createdAt,
 			&r.accountName, &r.siteCode, &r.siteName); err != nil {
-			return nil, err
+			return ListResponse{}, err
 		}
 		out = append(out, r.toResponse())
 	}
 	if err := rows.Err(); err != nil {
+		return ListResponse{}, err
+	}
+	return ListResponse{
+		Data: out, Total: total, Page: page, Limit: limit,
+		TotalCount: totalCount, RunningCount: runningCount,
+	}, nil
+}
+
+// RunningTorrentIDs 返回运行中的保种任务对应的种子 ID，供搜索页标记「保种中」。
+func (s *Service) RunningTorrentIDs(accountID string) ([]string, error) {
+	q := `SELECT DISTINCT torrentId FROM FakeSeedJob WHERE status='RUNNING'`
+	var args []interface{}
+	if accountID != "" {
+		q += " AND accountId=?"
+		args = append(args, accountID)
+	}
+	rows, err := s.pool.Query(q, args...)
+	if err != nil {
 		return nil, err
 	}
-	if out == nil {
-		out = []FakeSeedJobResponse{}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // RestoreRunning 服务启动时恢复 RUNNING 任务（避免重启后丢失）
@@ -846,12 +912,41 @@ func writeErr(c *gin.Context, err error) {
 
 func ListHandler(svc *Service) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		resp, err := svc.List(c.Query("accountId"))
+		page, limit := 1, 20
+		if v := c.Query("page"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				page = n
+			}
+		}
+		if v := c.Query("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil {
+				limit = n
+			}
+		}
+		status := c.Query("status")
+		switch status {
+		case "", "RUNNING", "STOPPED", "ERROR":
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"statusCode": 400, "message": "无效的状态筛选"})
+			return
+		}
+		resp, err := svc.List(c.Query("accountId"), status, page, limit)
 		if err != nil {
 			writeErr(c, err)
 			return
 		}
 		c.JSON(http.StatusOK, resp)
+	}
+}
+
+func RunningIDsHandler(svc *Service) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		ids, err := svc.RunningTorrentIDs(c.Query("accountId"))
+		if err != nil {
+			writeErr(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, ids)
 	}
 }
 
