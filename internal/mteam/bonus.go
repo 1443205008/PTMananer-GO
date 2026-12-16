@@ -172,10 +172,18 @@ func ParseBonusBaseline(p *MyBonusFormulaParams) *BonusBaseline {
 
 	// base 是当前实际生效的 arctan 部分。
 	// 当前版本 allBonus = base + 固定做种奖励；老版本可能只返回 base。
+	oldFormat := hasAll && hasA && closeBonus(fan, allBonus)
+	if oldFormat && hasFixedParams && fixedKnown {
+		// 固定奖励相对 allBonus 很小时也可能落在 closeBonus 容差内；
+		// 若扣除固定奖励后更接近 arctan 基础值，则应按当前格式拆分。
+		if candidate := allBonus - fixed; candidate >= 0 && math.Abs(fan-candidate) < math.Abs(fan-allBonus) {
+			oldFormat = false
+		}
+	}
 	base := 0.0
 	fixedIncluded := false
 	switch {
-	case hasAll && hasA && closeBonus(fan, allBonus):
+	case oldFormat:
 		// allBonus 就是 arctan 部分（旧格式），不应再扣固定奖励。
 		base = fan
 		fixed = 0

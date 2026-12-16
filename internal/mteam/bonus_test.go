@@ -119,6 +119,22 @@ func TestParseBonusBaseline(t *testing.T) {
 		t.Fatalf("inverse A=%v base=%v", inverse.A, BaseBonusForA(inverse.A, DefaultBonusB0, DefaultBonusL))
 	}
 
+	// 固定做种数奖励相对 allBonus 很小（落在 closeBonus 容差内）时仍应正确拆分。
+	fanHigh := BaseBonusForA(3000, DefaultBonusB0, DefaultBonusL)
+	smallFixed := ParseBonusBaseline(&MyBonusFormulaParams{
+		A:               strPtr("3000"),
+		Count:           strPtr("1"),
+		AllBonus:        strPtr(formatFloat(fanHigh + 0.7)),
+		PerseedingBonus: strPtr("0.7"),
+		MaxseedingBonus: strPtr("14"),
+	})
+	if smallFixed == nil || !smallFixed.FixedIncluded || math.Abs(smallFixed.FixedSeedingBonus-0.7) > 1e-9 {
+		t.Fatalf("small fixed split: %+v", smallFixed)
+	}
+	if math.Abs(smallFixed.BaseBonus-fanHigh) > 1e-5 {
+		t.Fatalf("small fixed base = %v, want ≈%v", smallFixed.BaseBonus, fanHigh)
+	}
+
 	// 若接口返回的 a 未按 50 个截断，应以 allBonus 拆出的基础奖励为准。
 	fixedMax := 0.7 * 14
 	uncapped := ParseBonusBaseline(&MyBonusFormulaParams{
