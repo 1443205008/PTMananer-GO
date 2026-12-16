@@ -43,6 +43,9 @@ type SearchItem struct {
 	DiscountEndTime *string `json:"discountEndTime"`
 	Imdb            *string `json:"imdb"`
 	IsSeeding       bool    `json:"isSeeding"`
+	IsOfficial      bool    `json:"isOfficial"`
+	// BonusDelta 预计开始做种后每小时新增的魔力值；无法获取 mybonus 基线时为 null。
+	BonusDelta *float64 `json:"bonusDelta"`
 }
 
 type SearchResponse struct {
@@ -57,6 +60,7 @@ type mteamProvider interface {
 	SearchTorrents(accountID string, params mteam.SearchRequest) (*mteam.PageResult, error)
 	GenDlToken(accountID, torrentID string) (string, error)
 	GetTeamList(accountID string) ([]mteam.Team, error)
+	GetBonusBaseline(accountID string) (*mteam.BonusBaseline, error)
 }
 
 func (s *Service) resolveSearchAccount(ctx context.Context) (string, string, mteamProvider, error) {
@@ -129,11 +133,18 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 		return SearchResponse{}, err
 	}
 
+	var baseline *mteam.BonusBaseline
+	if len(rawItems) > 0 {
+		baseline = s.loadBonusBaseline(ctx, accountID, provider)
+	}
+	now := time.Now()
+
 	items := make([]SearchItem, 0, len(rawItems))
 	for _, t := range rawItems {
 		item := SearchItem{
 			ID: t.ID, Name: t.Name, SmallDescr: t.SmallDescr, Size: orStr(t.Size, "0"),
 			Category: t.Category, CreatedDate: t.CreatedDate, Imdb: t.Imdb,
+			IsOfficial: t.IsOfficial(),
 		}
 		if t.Status != nil {
 			item.Seeders = atoi(t.Status.Seeders)
@@ -143,6 +154,10 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 			item.DiscountEndTime = t.Status.DiscountEndTime
 		}
 		item.IsSeeding = seeding[t.ID]
+		if baseline != nil {
+			delta := baseline.EstimateTorrentDelta(&t, now)
+			item.BonusDelta = &delta
+		}
 		items = append(items, item)
 	}
 
@@ -155,6 +170,48 @@ func (s *Service) SearchTorrents(keyword string, page, pageSize int, mode, disco
 		Page:     atoiDefault(result.PageNumber.String(), 1),
 		PageSize: atoiDefault(result.PageSize.String(), pageSize),
 	}, nil
+}
+
+const bonusBaselineCachePrefix = "ptmanager:cache:bonusbaseline:"
+const bonusBaselineCacheTTL = time.Minute
+
+// loadBonusBaseline 获取当前账户的时魔公式基线，并在 Redis 中短暂缓存。
+// mybonus 失败只记录日志，搜索结果仍然正常返回（bonusDelta 为 null）。
+func (s *Service) loadBonusBaseline(ctx context.Context, accountID string, provider mteamProvider) *mteam.BonusBaseline {
+	cacheKey := bonusBaselineCachePrefix + accountID
+	if s.rdb != nil {
+		if raw, err := s.rdb.Get(ctx, cacheKey).Bytes(); err == nil && len(raw) > 0 {
+			var cached mteam.BonusBaseline
+			if err := jsonUnmarshal(raw, &cached); err == nil {
+				return &cached
+			}
+		}
+	}
+
+	baseline, err := provider.GetBonusBaseline(accountID)
+	if err != nil {
+		log.Printf("[search] 获取时魔公式基线失败: %v", err)
+		return nil
+	}
+	if baseline == nil {
+		log.Printf("[search] mybonus 未返回公式参数，跳过时魔估算")
+		return nil
+	}
+	if baseline.SeedingCount < 0 {
+		// 兜底：老版本 mybonus 不返回 count 时，用本地做种数判断 50 个上限。
+		var count int
+		if err := s.pool.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM TrackerTorrent WHERE accountId=? AND status='SEEDING'`, accountID).Scan(&count); err == nil {
+			baseline.SeedingCount = count
+		}
+	}
+
+	if s.rdb != nil {
+		if raw, err := jsonMarshal(baseline); err == nil {
+			s.rdb.Set(ctx, cacheKey, raw, bonusBaselineCacheTTL)
+		}
+	}
+	return baseline
 }
 
 // seedingSet 返回当前页中「已在做种 / 本地保种中」的种子 ID 集合。

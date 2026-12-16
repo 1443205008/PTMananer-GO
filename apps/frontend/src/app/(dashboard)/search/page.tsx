@@ -7,7 +7,7 @@ import { useStartFakeSeed, useFakeSeedJobs } from '@/hooks/use-fake-seed';
 import { useAccounts } from '@/hooks/use-accounts';
 import { useSettings } from '@/hooks/use-settings';
 import { useLocalStorage } from '@/hooks/use-local-storage';
-import { formatBytes, formatRelativeTime } from '@/lib/formatters';
+import { formatBytes, formatBonusRate, formatRelativeTime } from '@/lib/formatters';
 import { cn } from '@/lib/utils';
 import type { TorrentSearchItem, SearchMode, SearchDiscount, SearchSortField, SearchTeam } from '@/types/api';
 
@@ -349,6 +349,17 @@ function TorrentRow({ torrent, accountId, isFakeSeeding }: {
 
   const seedDone = seedMutation.isSuccess || torrent.isSeeding || isFakeSeeding;
   const seedError = seedMutation.error as Error | null;
+  const bonusDelta = torrent.bonusDelta;
+  const bonusLabel = torrent.isSeeding
+    ? '已计入'
+    : bonusDelta != null
+      ? (bonusDelta > 0 ? `+${formatBonusRate(bonusDelta)}/h` : '≈0/h')
+      : null;
+  const bonusTitle = torrent.isSeeding
+    ? '该种子已在做种，当前时魔已包含它的贡献'
+    : bonusDelta != null
+      ? `预计：开始做种后每小时魔力约增加 ${formatBonusRate(bonusDelta)}${torrent.isOfficial ? '（含官方种子加成）' : ''}，按 M-Team 官方公式估算。`
+      : undefined;
 
   return (
     <div className="bento-card py-3">
@@ -359,6 +370,14 @@ function TorrentRow({ torrent, accountId, isFakeSeeding }: {
           {discountCfg && (
             <span className={cn('rounded border px-1.5 py-0.5 text-[10px] font-semibold', discountCfg.cls)}>
               {discountCfg.label}
+            </span>
+          )}
+          {torrent.isOfficial && (
+            <span
+              className="rounded border border-accent/25 bg-accent/10 px-1.5 py-0.5 text-[10px] font-semibold text-accent"
+              title="M-Team 官方种子，享受额外做种魔力加成"
+            >
+              官方
             </span>
           )}
           <p className="text-sm font-medium text-fg leading-snug line-clamp-2">{torrent.name}</p>
@@ -377,6 +396,17 @@ function TorrentRow({ torrent, accountId, isFakeSeeding }: {
           <span className="flex items-center gap-1">
             <Users className="h-3 w-3" />{torrent.timesCompleted}
           </span>
+          {bonusLabel && (
+            <span
+              className={cn(
+                'flex items-center gap-1 font-medium',
+                torrent.isSeeding ? 'text-fg-subtle' : 'text-accent-violet',
+              )}
+              title={bonusTitle}
+            >
+              <Zap className="h-3 w-3" />{bonusLabel}
+            </span>
+          )}
           {torrent.createdDate && <span>{formatRelativeTime(torrent.createdDate)}</span>}
           {torrent.imdb && (
             <a href={`https://www.imdb.com/title/${torrent.imdb}`} target="_blank" rel="noreferrer"

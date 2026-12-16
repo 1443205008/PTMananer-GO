@@ -111,6 +111,7 @@ type SearchTorrentItem struct {
 	Size        string               `json:"size"`
 	Category    *string              `json:"category"`
 	CreatedDate *string              `json:"createdDate"`
+	Team        *string              `json:"team"`
 	Status      *SearchTorrentStatus `json:"status"`
 	Imdb        *string              `json:"imdb"`
 }
@@ -125,9 +126,29 @@ type SearchTorrentStatus struct {
 
 // MyBonusResponse /api/tracker/mybonus
 type MyBonusResponse struct {
-	FormulaParams *struct {
-		FinalBs *string `json:"finalBs"`
-	} `json:"formulaParams"`
+	FormulaParams *MyBonusFormulaParams `json:"formulaParams"`
+}
+
+// MyBonusFormulaParams mybonus 的公式参数。
+// 字段在不同 M-Team 版本中可能为 camelCase / 小写（a），全部按字符串数字兼容。
+type MyBonusFormulaParams struct {
+	FinalBs     *string `json:"finalBs"`
+	AllBonus    *string `json:"allBonus"`
+	CallBonus   *string `json:"callBonus"`
+	DonorBs     *string `json:"donorBs"`
+	UserClassBs *string `json:"userClassBs"`
+	H24UpBs     *string `json:"h24UpBs"`
+	TfaBs       *string `json:"tfaBs"`
+
+	A      *string `json:"A"`
+	ALower *string `json:"a"`
+	Count  *string `json:"count"`
+	CaGb   *string `json:"caGb"`
+
+	TzeroBonus *string `json:"tzeroBonus"`
+	NzeroBonus *string `json:"nzeroBonus"`
+	BzeroBonus *string `json:"bzeroBonus"`
+	Lbonus     *string `json:"lbonus"`
 }
 
 // SearchRequest 站内搜索请求

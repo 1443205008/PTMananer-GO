@@ -212,6 +212,10 @@ export interface TorrentSearchItem {
   imdb?: string | null;
   /** 当前默认账户是否已经在该种子上做种 */
   isSeeding: boolean;
+  /** 是否为 M-Team 官方种子（享受额外做种魔力加成） */
+  isOfficial: boolean;
+  /** 预计新增该种子后每小时的魔力增量；无法获取 mybonus 基线时为 null */
+  bonusDelta?: number | null;
 }
 
 export interface TorrentSearchResponse {

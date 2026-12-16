@@ -28,3 +28,13 @@ export function formatBonusGrowth(delta: number): string {
   const sign = delta > 0 ? '+' : '−';
   return `${sign}${Math.abs(delta).toLocaleString('en-US', { maximumFractionDigits: 0 })}`;
 }
+
+/** 格式化小时魔力速率，如 "0.0123" / "1.5"（最多 4 位小数，极小值用 6 位） */
+export function formatBonusRate(rate: number): string {
+  if (!Number.isFinite(rate)) return '0';
+  const digits = rate !== 0 && Math.abs(rate) < 0.0001 ? 6 : 4;
+  return rate.toLocaleString('en-US', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: digits,
+  });
+}

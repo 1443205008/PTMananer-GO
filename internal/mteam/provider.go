@@ -302,6 +302,33 @@ func (p *Provider) fetchSelfProfile(apiKey string) (*Member, error) {
 	return &member, nil
 }
 
+// GetBonusBaseline 获取当前账户的时魔公式基线，用于估算搜索结果新增做种后的边际时魔。
+func (p *Provider) GetBonusBaseline(accountID string) (*BonusBaseline, error) {
+	apiKey, err := p.getDecryptedAPIKey(accountID)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := p.resolveUID(accountID, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	var resp MyBonusResponse
+	if err := p.client.Request(EndpointMyBonus, apiKey, map[string]interface{}{"uid": uid}, &resp, p.client.maxRetries); err != nil {
+		return nil, err
+	}
+	baseline := ParseBonusBaseline(resp.FormulaParams)
+	if baseline == nil {
+		return nil, fmt.Errorf("mybonus formulaParams 缺少 A/allBonus")
+	}
+	// 老版本 mybonus 不返回做种数，用种子列表 total 补齐 50 个上限判断。
+	if baseline.SeedingCount < 0 {
+		if count, err := p.fetchTorrentCount(apiKey, uid, "SEEDING"); err == nil {
+			baseline.SeedingCount = count
+		}
+	}
+	return baseline, nil
+}
+
 // fetchBonusHourlyRate 从 tracker/mybonus 取 finalBs（时魔值 bonus/h），失败时返回 nil
 func (p *Provider) fetchBonusHourlyRate(apiKey string, uid int) *float64 {
 	var resp MyBonusResponse
