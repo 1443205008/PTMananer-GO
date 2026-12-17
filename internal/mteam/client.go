@@ -72,16 +72,22 @@ type Client struct {
 	maxRetries int
 	httpClient *http.Client
 
-	mu          sync.Mutex
-	rateWindow  []time.Time // 滑动窗口时间戳
-	rateLimit   int         // 每分钟
-	lastRequest time.Time   // 上一次请求时间，用于均匀间隔
+	mu         sync.Mutex
+	rateWindow []time.Time // 滑动窗口时间戳
+	rateLimit  int         // 每分钟
 }
+
+const (
+	rateLimitWindow   = time.Minute
+	shortRateWindow   = 5 * time.Second
+	shortRateLimit    = 3
+	rateLimitJitterMs = 50
+)
 
 func NewClient(cfg *config.Config) *Client {
 	rateLimit := cfg.MTeamRateLimitPerMin
 	if rateLimit <= 0 {
-		rateLimit = 30
+		rateLimit = 15
 	}
 	return &Client{
 		baseURL:    cfg.MTeamBaseURL,
@@ -198,30 +204,38 @@ func (c *Client) backoffDelay(attempt int) time.Duration {
 	return base
 }
 
-// enforceRateLimit 滑动窗口 Rate Limiter（每分钟 N 次），并把请求均匀摊开。
+// enforceRateLimit 双滑动窗口 Rate Limiter：
+// 每分钟最多 rateLimit 次，且每 5 秒最多 3 次。
 // 睡眠时释放锁，避免一个慢请求把搜索等交互请求一起堵住。
 func (c *Client) enforceRateLimit() {
-	const window = time.Minute
-	minInterval := window / time.Duration(c.rateLimit)
-
 	for {
 		c.mu.Lock()
 		now := time.Now()
-		c.pruneRateWindow(now, window)
+		c.pruneRateWindow(now, rateLimitWindow)
 
 		var wait time.Duration
-		if !c.lastRequest.IsZero() {
-			if d := minInterval - now.Sub(c.lastRequest); d > wait {
-				wait = d
-			}
-		}
 		if len(c.rateWindow) >= c.rateLimit {
-			if d := window - now.Sub(c.rateWindow[0]) + 50*time.Millisecond; d > wait {
+			if d := rateLimitWindow - now.Sub(c.rateWindow[0]) + rateLimitJitterMs*time.Millisecond; d > wait {
 				wait = d
 			}
 		}
+
+		// 每 5 秒滑窗内最多 shortRateLimit 次（时间戳按顺序保存，从尾部统计）。
+		shortStart := len(c.rateWindow)
+		for i := len(c.rateWindow) - 1; i >= 0; i-- {
+			if now.Sub(c.rateWindow[i]) < shortRateWindow {
+				shortStart = i
+			} else {
+				break
+			}
+		}
+		if len(c.rateWindow)-shortStart >= shortRateLimit {
+			if d := shortRateWindow - now.Sub(c.rateWindow[shortStart]) + rateLimitJitterMs*time.Millisecond; d > wait {
+				wait = d
+			}
+		}
+
 		if wait <= 0 {
-			c.lastRequest = now
 			c.rateWindow = append(c.rateWindow, now)
 			c.mu.Unlock()
 			return

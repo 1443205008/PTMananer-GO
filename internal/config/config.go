@@ -71,7 +71,7 @@ func Load() (*Config, error) {
 			maxRetries = n
 		}
 	}
-	rateLimit := 30
+	rateLimit := 15
 	if r := os.Getenv("MTEAM_RATE_LIMIT_PER_MINUTE"); r != "" {
 		if n, err := strconv.Atoi(r); err == nil {
 			rateLimit = n
